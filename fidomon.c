@@ -1,0 +1,436 @@
+// fidomon — статусное табло FidoNet-узла на SparkFun OLED Block (Intel Edison)
+// Экран 64x48, fbtft/ssd1306, 16bpp RGB565. Ввод: джойстик gpio-keys.
+// Сборка: gcc -O2 -static -o fidomon fidomon.c
+
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <time.h>
+#include <poll.h>
+#include <dirent.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/statvfs.h>
+#include <sys/stat.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+
+#define W 64
+#define H 48
+#define COLS 10
+#define ROWS 6
+
+// Реальные коды кнопок джойстика (gpio-keys), НЕ стандартные KEY_ENTER/A/B из
+// <linux/input.h> (28/30/48) - те никогда не совпадут с тем, что шлёт плата.
+// Подтверждено чтением битовой маски KEY= в /proc/bus/input/devices.
+#define BTN_UP     103
+#define BTN_DOWN   108
+#define BTN_LEFT   105
+#define BTN_RIGHT  106
+#define BTN_CENTER 288
+#define BTN_A      104
+#define BTN_B      109
+
+static const uint8_t font5x7[96][5] = {
+{0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},
+{0x14,0x7F,0x14,0x7F,0x14},{0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},
+{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},{0x00,0x1C,0x22,0x41,0x00},
+{0x00,0x41,0x22,0x1C,0x00},{0x14,0x08,0x3E,0x08,0x14},{0x08,0x08,0x3E,0x08,0x08},
+{0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},
+{0x20,0x10,0x08,0x04,0x02},{0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},
+{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},{0x18,0x14,0x12,0x7F,0x10},
+{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+{0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},
+{0x00,0x56,0x36,0x00,0x00},{0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},
+{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},{0x32,0x49,0x79,0x41,0x3E},
+{0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+{0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},
+{0x3E,0x41,0x49,0x49,0x7A},{0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},
+{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},{0x7F,0x40,0x40,0x40,0x40},
+{0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+{0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},
+{0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},
+{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,0x08,0x14,0x63},
+{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
+{0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},
+{0x40,0x40,0x40,0x40,0x40},{0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},
+{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},{0x38,0x44,0x44,0x48,0x7F},
+{0x38,0x54,0x54,0x54,0x18},{0x08,0x7E,0x09,0x01,0x02},{0x0C,0x52,0x52,0x52,0x3E},
+{0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},
+{0x7F,0x10,0x28,0x44,0x00},{0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},
+{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},{0x7C,0x14,0x14,0x14,0x08},
+{0x08,0x14,0x14,0x18,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
+{0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},
+{0x3C,0x40,0x30,0x40,0x3C},{0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},
+{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},{0x00,0x00,0x7F,0x00,0x00},
+{0x00,0x41,0x36,0x08,0x00},{0x08,0x08,0x2A,0x1C,0x08},{0x00,0x00,0x00,0x00,0x00},
+};
+
+static uint8_t canvas[H][W];           // 0/1
+static uint16_t *fbmem; static int fbfd = -1; static long fblen;
+static int test_mode = 0;
+static long g_tick = 0;                // секунды с запуска, для часов/скринсейвера
+static long now_ms(void) {
+	struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void cls(void) { memset(canvas, 0, sizeof canvas); }
+static void px(int x, int y, int on) {
+	if (x < 0 || y < 0 || x >= W || y >= H) return;
+	canvas[y][x] = on ? 1 : 0;
+}
+static void glyph(int x, int y, char c, int inv) {
+	if ((unsigned char)c < 32 || (unsigned char)c > 127) c = '?';
+	const uint8_t *g = font5x7[(unsigned char)c - 32];
+	for (int col = 0; col < 6; col++) {
+		uint8_t bits = col < 5 ? g[col] : 0;
+		for (int row = 0; row < 8; row++) {
+			int on = (bits >> row) & 1;
+			px(x + col, y + row, inv ? !on : on);
+		}
+	}
+}
+static void text(int cx, int cy, const char *s, int inv) {
+	for (int i = 0; s[i] && cx + i < COLS; i++)
+		glyph((cx + i) * 6, cy * 8, s[i], inv);
+}
+static void bar(int cy, int pct) {            // горизонтальная шкала
+	int y = cy * 8 + 2, w = (pct * (W - 4)) / 100;
+	for (int x = 0; x < W - 4; x++) { px(2 + x, y, x < w); px(2 + x, y + 3, x < w); }
+	for (int yy = y; yy <= y + 3; yy++) { px(1, yy, 1); px(W - 2, yy, 1); }
+}
+static int triangle_wave(long t, int max_val, int period) {  // 0..max_val..0..max_val...
+	if (max_val <= 0 || period <= 0) return 0;
+	long m = t % (2L * period);
+	if (m > period) m = 2L * period - m;
+	return (int)((long)max_val * m / period);
+}
+static void text_marquee(int cx, int cy, int width, const char *s, int inv) {
+	// если влезает целиком - просто выводим и дополняем пробелами;
+	// если нет - плавная посимвольная бегущая строка (пиксельный сдвиг внутри глифа)
+	int len = (int)strlen(s);
+	if (len <= width) {
+		char buf[32];
+		snprintf(buf, sizeof buf, "%-*.*s", width, width, s);
+		text(cx, cy, buf, inv);
+		return;
+	}
+	char padded[80];
+	snprintf(padded, sizeof padded, "%s   ", s);   // зазор между повторами
+	int plen = (int)strlen(padded);
+	if (plen < 1) plen = 1;
+	// скорость: ~12 пикселей в секунду - заметно быстрее, и рендер по
+	// миллисекундам (не по целым секундам) даёт настоящую плавность
+	long pix = (now_ms() * 12 / 1000) % (plen * 6);
+	int charoff = (int)(pix / 6);
+	int pxoff = (int)(pix % 6);
+	for (int i = 0; i < width + 1 && (cx + i) < COLS; i++) {
+		char c = padded[(charoff + i) % plen];
+		if ((unsigned char)c < 32 || (unsigned char)c > 127) c = '?';
+		const uint8_t *g = font5x7[(unsigned char)c - 32];
+		int x0 = (cx + i) * 6 - pxoff, y0 = cy * 8;
+		for (int col = 0; col < 6; col++) {
+			uint8_t bits = (col < 5 ? g[col] : 0);
+			for (int row = 0; row < 8; row++) {
+				int on = (bits >> row) & 1;
+				px(x0 + col, y0 + row, inv ? !on : on);
+			}
+		}
+	}
+}
+
+static void fb_flush(int xoff, int yoff) {
+	if (test_mode) {
+		printf("\x1b[H\x1b[2J+"); for (int x=0;x<W;x++) putchar('-'); printf("+\n");
+		for (int y = 0; y < H; y++) { putchar('|');
+			for (int x = 0; x < W; x++) putchar(canvas[y][x] ? '#' : ' ');
+			printf("|\n"); }
+		putchar('+'); for (int x=0;x<W;x++) putchar('-'); printf("+\n");
+		fflush(stdout); return;
+	}
+	if (!fbmem) return;
+	for (int y = 0; y < H; y++)
+		for (int x = 0; x < W; x++) {
+			int sy = y - yoff, sx = x - xoff;
+			int on = (sy >= 0 && sy < H && sx >= 0 && sx < W) ? canvas[sy][sx] : 0;
+			fbmem[y * (128 / 2) + x] = on ? 0xFFFF : 0x0000;
+		}
+}
+
+/* ---------- сбор данных ---------- */
+
+static char nodeaddr[32] = "2:5030/165";
+
+static int run(const char *cmd, char *out, size_t n) {
+	FILE *f = popen(cmd, "r"); if (!f) return -1;
+	out[0] = 0; if (fgets(out, n, f)) { size_t l = strlen(out); if (l && out[l-1]=='\n') out[l-1]=0; }
+	return pclose(f);
+}
+static int svc_active(const char *unit) {
+	char b[64], cmd[128];
+	snprintf(cmd, sizeof cmd, "systemctl is-active %s 2>/dev/null", unit);
+	run(cmd, b, sizeof b);
+	return strcmp(b, "active") == 0;
+}
+static long uptime_s(void) {
+	FILE *f = fopen("/proc/uptime", "r"); double u = 0;
+	if (f) { if (fscanf(f, "%lf", &u) != 1) u = 0; fclose(f); } return (long)u;
+}
+static void loadavg(char *b, size_t n) {
+	FILE *f = fopen("/proc/loadavg", "r"); b[0]=0;
+	if (f) { if (!fgets(b, n, f)) b[0]=0; fclose(f); }
+	char *sp = strchr(b, ' '); if (sp) *sp = 0;
+}
+static void meminfo(long *used_mb, long *tot_mb) {
+	FILE *f = fopen("/proc/meminfo", "r"); long tot=0, avail=0; char k[64]; long v;
+	*used_mb = *tot_mb = 0; if (!f) return;
+	while (fscanf(f, "%63s %ld kB\n", k, &v) == 2) {
+		if (!strcmp(k, "MemTotal:")) tot = v;
+		else if (!strcmp(k, "MemAvailable:")) { avail = v; break; }
+	}
+	fclose(f); *tot_mb = tot/1024; *used_mb = (tot-avail)/1024;
+}
+static long disk_free_mb(const char *path) {
+	struct statvfs s; if (statvfs(path, &s)) return -1;
+	return (long)((double)s.f_bavail * s.f_frsize / 1048576.0);
+}
+static void wlan_ip(char *b, size_t n) {
+	run("ip -4 addr show wlan0 2>/dev/null | awk '/inet /{split($2,a,\"/\");print a[1];exit}'", b, n);
+	if (!b[0]) snprintf(b, n, "no ip");
+}
+static void wlan_ssid(char *b, size_t n) {
+	run("connmanctl services 2>/dev/null | awk '/^\\*A/{print $2;exit}'", b, n);
+	if (!b[0]) snprintf(b, n, "-");
+}
+static int wlan_signal(void) {
+	char b[32]; run("awk 'NR==3{print int($4)}' /proc/net/wireless 2>/dev/null", b, sizeof b);
+	return b[0] ? atoi(b) : 0;
+}
+static int count_files(const char *dir) {
+	DIR *d = opendir(dir); if (!d) return -1; int n = 0; struct dirent *e;
+	while ((e = readdir(d))) if (e->d_name[0] != '.') n++;
+	closedir(d); return n;
+}
+static void binkd_last(char *b, size_t n) {
+	run("awk '/done/{t=$2} END{print t}' /var/log/binkd.log 2>/dev/null", b, n);
+	if (!b[0]) snprintf(b, n, "--:--");
+}
+
+/* ---------- экраны ---------- */
+
+static void human_uptime(char *b, size_t n) {
+	long u = uptime_s();
+	if (u >= 86400) snprintf(b, n, "%ldd %ldh", u/86400, (u%86400)/3600);
+	else snprintf(b, n, "%ldh %ldm", u/3600, (u%3600)/60);
+}
+
+static void screen_node(void) {
+	char b[32]; cls();
+	text(0, 0, nodeaddr, 0);
+	snprintf(b, sizeof b, "BBS %s", svc_active("mystic") ? "up" : "DOWN");
+	text(0, 2, b, 0);
+	int m = count_files("/opt/mystic/echomail/in");
+	if (m < 0) m = count_files("/opt/mystic/netmail");
+	snprintf(b, sizeof b, "MAIL %s", m < 0 ? "n/a" : ({ static char t[8]; snprintf(t,8,"%d",m); t; }));
+	text(0, 3, b, 0);
+	snprintf(b, sizeof b, "BINK %s", svc_active("binkd") ? "up" : "off");
+	text(0, 4, b, 0);
+}
+static void screen_link(void) {
+	char b[32], t[16]; cls();
+	text(0, 0, "-- LINK --", 0);
+	snprintf(b, sizeof b, "bnk %s", svc_active("binkd") ? "idle" : "off");
+	text(0, 1, b, 0);
+	binkd_last(t, sizeof t);
+	snprintf(b, sizeof b, "last %s", t); text(0, 2, b, 0);
+	text(0, 3, "up 5030/1", 0);
+	text(0, 4, "port 24554", 0);
+}
+static void screen_sys(void) {
+	char b[32], t[16]; long um, tm; cls();
+	text(0, 0, "-- SYS --", 0);
+	human_uptime(t, sizeof t); snprintf(b, sizeof b, "up %s", t); text(0, 1, b, 0);
+	loadavg(t, sizeof t);      snprintf(b, sizeof b, "ld %s", t); text(0, 2, b, 0);
+	meminfo(&um, &tm);         snprintf(b, sizeof b, "m %ld/%ld", um, tm); text(0, 3, b, 0);
+	long d = disk_free_mb("/");
+	if (d >= 1024) snprintf(b, sizeof b, "d %.1fG", d/1024.0);
+	else snprintf(b, sizeof b, "d %ldM", d);
+	text(0, 4, b, 0);
+}
+static void screen_net(void) {
+	static char ip[32] = "", ssid[32] = "";
+	static int sig = 0;
+	static long last_fetch_s = -1;
+	char b[32]; cls();
+	text(0, 0, "-- NET --", 0);
+	if (g_tick != last_fetch_s) {           // данные обновляем раз в секунду,
+		last_fetch_s = g_tick;              // не на каждый кадр анимации
+		wlan_ip(ip, sizeof ip);
+		wlan_ssid(ssid, sizeof ssid);
+		sig = wlan_signal();
+	}
+	text_marquee(0, 1, COLS, ip, 0);
+	text_marquee(0, 2, COLS, ssid, 0);
+	snprintf(b, sizeof b, "sig %ddBm", sig); text(0, 3, b, 0);
+	if (sig) bar(4, sig > -50 ? 100 : sig < -90 ? 5 : (sig + 95) * 2);
+}
+static void screen_clock(void) {
+	char b[16]; time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+	cls();
+	snprintf(b, sizeof b, "%02d:%02d", tm.tm_hour, tm.tm_min);
+	int tw = (int)strlen(b) * 12;                      // ширина цифр x2
+	int th = 14;
+	int maxx = W - tw > 0 ? W - tw : 0;
+	int maxy = H - th > 0 ? H - th : 0;
+	// один проход от края до края - 10 минут (600 сек), по осям со сдвигом фазы
+	int ox = triangle_wave(g_tick, maxx, 600);
+	int oy = triangle_wave(g_tick + 150, maxy, 530);
+	for (int i = 0; b[i]; i++) {                       // двойной размер
+		const uint8_t *g = font5x7[(unsigned char)b[i]-32];
+		for (int c = 0; c < 5; c++) for (int r = 0; r < 7; r++)
+			if ((g[c] >> r) & 1) {
+				int X = ox + i*12 + c*2, Y = oy + r*2;
+				px(X,Y,1); px(X+1,Y,1); px(X,Y+1,1); px(X+1,Y+1,1);
+			}
+	}
+}
+
+/* ---------- меню ---------- */
+
+static const char *menu_items[] = {
+	"Poll now", "Services", "Network", "Info", "Reboot", "Power off", "Exit"
+};
+#define MENU_N ((int)(sizeof menu_items / sizeof menu_items[0]))
+
+static void draw_menu(int sel, int top) {
+	cls(); text(0, 0, "== MENU ==", 0);
+	for (int i = 0; i < 5 && top + i < MENU_N; i++) {
+		char b[16]; snprintf(b, sizeof b, "%-10s", menu_items[top + i]);
+		text(0, 1 + i, b, top + i == sel);
+	}
+}
+static void toast(const char *msg) {
+	cls(); text(0, 2, msg, 0); fb_flush(0, 0); sleep(1);
+}
+static int confirm(const char *what) {
+	cls(); text(0, 1, what, 0); text(0, 3, "A=yes", 0); text(0, 4, "B=no", 0);
+	fb_flush(0, 0); return 0;   // подтверждение обрабатывается в основном цикле
+}
+
+/* ---------- главный цикл ---------- */
+
+static volatile sig_atomic_t stop = 0;
+static void on_sig(int s) { (void)s; stop = 1; }
+
+int main(int argc, char **argv) {
+	const char *fbdev = "/dev/fb0", *indev = "/dev/input/event0";
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "-t")) test_mode = 1;
+		else if (!strcmp(argv[i], "-f") && i+1 < argc) fbdev = argv[++i];
+		else if (!strcmp(argv[i], "-i") && i+1 < argc) indev = argv[++i];
+		else if (!strcmp(argv[i], "-a") && i+1 < argc) snprintf(nodeaddr, sizeof nodeaddr, "%s", argv[++i]);
+		else { fprintf(stderr, "usage: %s [-t] [-f fb] [-i input] [-a addr]\n", argv[0]); return 1; }
+	}
+	signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
+
+	if (!test_mode) {
+		fbfd = open(fbdev, O_RDWR);
+		if (fbfd < 0) { perror(fbdev); return 1; }
+		struct fb_var_screeninfo v; struct fb_fix_screeninfo f;
+		ioctl(fbfd, FBIOGET_VSCREENINFO, &v); ioctl(fbfd, FBIOGET_FSCREENINFO, &f);
+		fblen = f.smem_len;
+		fbmem = mmap(NULL, fblen, PROT_READ|PROT_WRITE, MAP_SHARED, fbfd, 0);
+		if (fbmem == MAP_FAILED) { perror("mmap"); return 1; }
+	}
+	int in = open(indev, O_RDONLY | O_NONBLOCK);
+	if (in < 0 && !test_mode) fprintf(stderr, "warn: %s: %s\n", indev, strerror(errno));
+
+	int screen = 0, nscreens = 4, menu = 0, sel = 0, top = 0;
+	long idle_ms = 0, pending = 0; int sleeping = 0;
+	const long IDLE_CLOCK_MS = 60L * 1000;              // минута простоя - часы-скринсейвер
+	const long IDLE_OFF_MS   = IDLE_CLOCK_MS + 600L * 1000;  // ещё 10 минут - гасим панель
+	long last_ms = now_ms();
+
+	while (!stop) {
+		// на экране сети строка может бежать - опрашиваем чаще для плавности,
+		// на остальных экранах redraw раз в секунду вполне достаточно
+		int poll_ms = (!menu && !pending && screen == 3 && idle_ms <= IDLE_CLOCK_MS) ? 80 : 1000;
+		struct pollfd p = { .fd = in, .events = POLLIN };
+		int ready = in >= 0 ? poll(&p, 1, poll_ms) : (usleep(poll_ms * 1000), 0);
+		int pressed = 0, code = 0;
+
+		long t = now_ms(), dt = t - last_ms; last_ms = t;
+		g_tick = t / 1000;
+
+		if (ready > 0) {
+			struct input_event ev;
+			while (read(in, &ev, sizeof ev) == sizeof ev)
+				if (ev.type == EV_KEY && ev.value == 1) { pressed = 1; code = ev.code; }
+		}
+		if (pressed && sleeping) {                      // первое нажатие просто будит
+			sleeping = 0; idle_ms = 0;
+			continue;
+		}
+		if (pressed) {
+			idle_ms = 0;
+			if (pending) {                               // ждём подтверждения
+				if (code == BTN_A)      { toast(pending==1?"rebooting":"halting");
+				                          system(pending==1?"systemctl reboot":"systemctl poweroff"); }
+				pending = 0; menu = 1;
+			} else if (menu) {
+				switch (code) {
+				case BTN_UP:    if (sel > 0) sel--; if (sel < top) top = sel; break;
+				case BTN_DOWN:  if (sel < MENU_N-1) sel++; if (sel > top+4) top = sel-4; break;
+				case BTN_CENTER: case BTN_B:
+					if (code == BTN_B) { menu = 0; break; }
+					switch (sel) {
+					case 0: toast("polling..."); system("systemctl restart binkd"); break;
+					case 1: toast(svc_active("mystic")?"mystic up":"mystic DOWN"); break;
+					case 2: { char ip[32]; wlan_ip(ip, sizeof ip); toast(ip); } break;
+					case 3: toast(nodeaddr); break;
+					case 4: pending = 1; confirm("Reboot?"); break;
+					case 5: pending = 2; confirm("Power off?"); break;
+					case 6: menu = 0; break;
+					} break;
+				default: break;
+				}
+			} else {
+				switch (code) {
+				case BTN_RIGHT: screen = (screen + 1) % nscreens; break;
+				case BTN_LEFT:  screen = (screen + nscreens - 1) % nscreens; break;
+				case BTN_CENTER: menu = 1; sel = top = 0; break;
+				default: break;
+				}
+			}
+		} else idle_ms += dt;
+
+		if (idle_ms > IDLE_OFF_MS) {            // панель выключена - рисовать нечего
+			sleeping = 1;
+			cls(); fb_flush(0, 0);
+			continue;
+		}
+		if (pending) { fb_flush(0, 0); continue; }
+		if (menu)                      draw_menu(sel, top);
+		else if (idle_ms > IDLE_CLOCK_MS) screen_clock();
+		else switch (screen) {
+			case 0: screen_node(); break;
+			case 1: screen_link(); break;
+			case 2: screen_sys();  break;
+			case 3: screen_net();  break;
+		}
+		fb_flush(0, 0);
+		if (test_mode && idle_ms > 3000) break;
+	}
+	cls(); fb_flush(0, 0);
+	if (fbmem) munmap(fbmem, fblen);
+	if (fbfd >= 0) close(fbfd);
+	if (in >= 0) close(in);
+	return 0;
+}
