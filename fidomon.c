@@ -305,7 +305,8 @@ static void screen_clock(void) {
 /* ---------- меню ---------- */
 
 static const char *menu_items[] = {
-	"Poll now", "Services", "Network", "Info", "Reboot", "Power off", "Exit"
+	"Poll now", "Backup", "Restore", "Services", "Network", "Info",
+	"Reboot", "Power off", "Exit"
 };
 #define MENU_N ((int)(sizeof menu_items / sizeof menu_items[0]))
 
@@ -318,6 +319,18 @@ static void draw_menu(int sel, int top) {
 }
 static void toast(const char *msg) {
 	cls(); text(0, 2, msg, 0); fb_flush(0, 0); sleep(1);
+}
+static void spawn(const char *shcmd) {       // запустить фоново, не блокируя UI
+	pid_t pid = fork();
+	if (pid == 0) {
+		setsid();
+		execl("/bin/sh", "sh", "-c", shcmd, (char*)NULL);
+		_exit(127);
+	}
+}
+static void do_backup(void) {
+	toast("backup...");
+	spawn("fido-backup >/srv/log/backup.log 2>&1");
 }
 static int confirm(const char *what) {
 	cls(); text(0, 1, what, 0); text(0, 3, "A=yes", 0); text(0, 4, "B=no", 0);
@@ -381,8 +394,11 @@ int main(int argc, char **argv) {
 		if (pressed) {
 			idle_ms = 0;
 			if (pending) {                               // ждём подтверждения
-				if (code == BTN_A)      { toast(pending==1?"rebooting":"halting");
-				                          system(pending==1?"systemctl reboot":"systemctl poweroff"); }
+				if (code == BTN_A) {
+					if (pending == 3) { toast("restoring"); spawn("fido-restore >/srv/log/restore.log 2>&1"); }
+					else { toast(pending==1?"rebooting":"halting");
+					       system(pending==1?"systemctl reboot":"systemctl poweroff"); }
+				}
 				pending = 0; menu = 1;
 			} else if (menu) {
 				switch (code) {
@@ -392,12 +408,14 @@ int main(int argc, char **argv) {
 					if (code == BTN_B) { menu = 0; break; }
 					switch (sel) {
 					case 0: toast("polling..."); system("systemctl restart binkd"); break;
-					case 1: toast(svc_active("mystic")?"mystic up":"mystic DOWN"); break;
-					case 2: { char ip[32]; wlan_ip(ip, sizeof ip); toast(ip); } break;
-					case 3: toast(nodeaddr); break;
-					case 4: pending = 1; confirm("Reboot?"); break;
-					case 5: pending = 2; confirm("Power off?"); break;
-					case 6: menu = 0; break;
+					case 1: do_backup(); break;
+					case 2: pending = 3; confirm("Restore?"); break;
+					case 3: toast(svc_active("mystic")?"mystic up":"mystic DOWN"); break;
+					case 4: { char ip[32]; wlan_ip(ip, sizeof ip); toast(ip); } break;
+					case 5: toast(nodeaddr); break;
+					case 6: pending = 1; confirm("Reboot?"); break;
+					case 7: pending = 2; confirm("Power off?"); break;
+					case 8: menu = 0; break;
 					} break;
 				default: break;
 				}
