@@ -31,7 +31,7 @@
 
 ## Меню (Center открывает, B закрывает)
 
-0. Poll mail — `systemctl restart binkd`
+0. Poll mail — реальный исходящий звонок аплинку: `binkd -c -p -P <uplink>@fidonet <binkd.cfg>`
 1. Backup — запускает `fido-backup` в фоне (без подтверждения)
 2. Restore — требует подтверждения (A = да), запускает `fido-restore` в фоне
 3. Mystic status — показать up/down
@@ -41,9 +41,23 @@
 7. Power off — требует подтверждения
 8. Exit — закрыть меню
 
-Backup/Restore пишут вывод в `/srv/log/backup.log` / `/srv/log/restore.log`
-(SD-карта `/srv`, переживает перепрошивку eMMC) через non-blocking `spawn()`
-(`fork()+setsid()+execl()`) — UI не виснет, даже если сам скрипт зависнет.
+Backup/Restore/Poll пишут вывод в `$LOG_DIR/{backup,restore,poll}.log`
+через non-blocking `spawn()` (`fork()+setsid()+execl()`) — UI не виснет,
+даже если сам скрипт зависнет.
+
+`binkd -c -p -P` (client-only, poll, quit-when-empty) не конфликтует с
+уже запущенным `binkd.service` за bind на 24554 — сервис держит только
+сервер-часть, клиентский вызов идёт отдельным короткоживущим процессом.
+
+## Конфигурация
+
+Параметры (адрес узла, адрес аплинка, путь к `binkd.cfg`, каталог логов)
+читаются из `/etc/fidomon/fidomon.cfg` (формат `KEY=VALUE`, см.
+`fidomon.cfg.sample` в этом репозитории). Реальный `fidomon.cfg` узел-специфичен
+и в git не хранится — он входит в `fido-backup`/`fido-restore` (SD-карта,
+переживает перепрошивку eMMC). CLI-флаг `-c <path>` переопределяет путь к
+конфигу, остальные флаги (`-a`, `-f`, `-i`, `-t`) переопределяют отдельные
+значения поверх файла.
 
 ## Таймауты простоя
 

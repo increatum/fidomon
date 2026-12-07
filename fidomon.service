@@ -6,7 +6,7 @@ After=multi-user.target
 Type=simple
 # fbcon рисует курсор поверх картинки — отвязываем консоль от fb0
 ExecStartPre=/bin/sh -c 'echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true'
-ExecStart=/usr/bin/fidomon -a 2:5030/165
+ExecStart=/usr/bin/fidomon
 Restart=always
 RestartSec=5
 

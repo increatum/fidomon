@@ -1,0 +1,15 @@
+# fidomon.cfg.sample — пример конфига; реальный живёт в /etc/fidomon/fidomon.cfg
+# и НЕ хранится в git (специфичен для конкретного узла). При перепрошивке
+# восстанавливается из бэкапа (см. fido-backup/fido-restore).
+
+# Свой адрес узла (показывается на экране/в меню)
+NODE_ADDR=2:5030/165
+
+# Адрес аплинка, которому звонит "Poll now" из меню
+UPLINK_ADDR=2:5030/0
+
+# Конфиг binkd, используемый при poll
+BINKD_CFG=/etc/binkd/binkd.cfg
+
+# Куда писать логи backup/restore/poll (SD-карта, переживает перепрошивку eMMC)
+LOG_DIR=/srv/log

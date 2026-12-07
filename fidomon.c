@@ -167,6 +167,28 @@ static void fb_flush(int xoff, int yoff) {
 /* ---------- сбор данных ---------- */
 
 static char nodeaddr[32] = "2:5030/165";
+static char uplink_addr[32] = "2:5030/0";
+static char binkd_cfg[128] = "/etc/binkd/binkd.cfg";
+static char log_dir[64] = "/srv/log";
+
+static void load_cfg(const char *path) {
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	char line[256];
+	while (fgets(line, sizeof line, f)) {
+		char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+		if (line[0] == '#' || line[0] == 0) continue;
+		char *eq = strchr(line, '=');
+		if (!eq) continue;
+		*eq = 0;
+		const char *key = line, *val = eq + 1;
+		if      (!strcmp(key, "NODE_ADDR"))   snprintf(nodeaddr,   sizeof nodeaddr,   "%s", val);
+		else if (!strcmp(key, "UPLINK_ADDR")) snprintf(uplink_addr,sizeof uplink_addr,"%s", val);
+		else if (!strcmp(key, "BINKD_CFG"))   snprintf(binkd_cfg,  sizeof binkd_cfg,  "%s", val);
+		else if (!strcmp(key, "LOG_DIR"))     snprintf(log_dir,    sizeof log_dir,    "%s", val);
+	}
+	fclose(f);
+}
 
 static int run(const char *cmd, char *out, size_t n) {
 	FILE *f = popen(cmd, "r"); if (!f) return -1;
@@ -330,7 +352,17 @@ static void spawn(const char *shcmd) {       // запустить фоново,
 }
 static void do_backup(void) {
 	toast("backup...");
-	spawn("fido-backup >/srv/log/backup.log 2>&1");
+	char cmd[160];
+	snprintf(cmd, sizeof cmd, "fido-backup >%s/backup.log 2>&1", log_dir);
+	spawn(cmd);
+}
+static void do_poll(void) {
+	toast("polling...");
+	char cmd[256];
+	snprintf(cmd, sizeof cmd,
+		"binkd -c -p -P %s@fidonet %s >%s/poll.log 2>&1",
+		uplink_addr, binkd_cfg, log_dir);
+	spawn(cmd);
 }
 static int confirm(const char *what) {
 	cls(); text(0, 1, what, 0); text(0, 3, "A=yes", 0); text(0, 4, "B=no", 0);
@@ -344,12 +376,16 @@ static void on_sig(int s) { (void)s; stop = 1; }
 
 int main(int argc, char **argv) {
 	const char *fbdev = "/dev/fb0", *indev = "/dev/input/event0";
+	const char *cfgpath = "/etc/fidomon/fidomon.cfg";
+	for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-c") && i+1 < argc) cfgpath = argv[++i];
+	load_cfg(cfgpath);
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-t")) test_mode = 1;
+		else if (!strcmp(argv[i], "-c") && i+1 < argc) i++;    // уже обработано выше
 		else if (!strcmp(argv[i], "-f") && i+1 < argc) fbdev = argv[++i];
 		else if (!strcmp(argv[i], "-i") && i+1 < argc) indev = argv[++i];
 		else if (!strcmp(argv[i], "-a") && i+1 < argc) snprintf(nodeaddr, sizeof nodeaddr, "%s", argv[++i]);
-		else { fprintf(stderr, "usage: %s [-t] [-f fb] [-i input] [-a addr]\n", argv[0]); return 1; }
+		else { fprintf(stderr, "usage: %s [-t] [-f fb] [-i input] [-a addr] [-c cfg]\n", argv[0]); return 1; }
 	}
 	signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
 
@@ -395,7 +431,12 @@ int main(int argc, char **argv) {
 			idle_ms = 0;
 			if (pending) {                               // ждём подтверждения
 				if (code == BTN_A) {
-					if (pending == 3) { toast("restoring"); spawn("fido-restore >/srv/log/restore.log 2>&1"); }
+					if (pending == 3) {
+						toast("restoring");
+						char cmd[160];
+						snprintf(cmd, sizeof cmd, "fido-restore >%s/restore.log 2>&1", log_dir);
+						spawn(cmd);
+					}
 					else { toast(pending==1?"rebooting":"halting");
 					       system(pending==1?"systemctl reboot":"systemctl poweroff"); }
 				}
@@ -407,7 +448,7 @@ int main(int argc, char **argv) {
 				case BTN_CENTER: case BTN_B:
 					if (code == BTN_B) { menu = 0; break; }
 					switch (sel) {
-					case 0: toast("polling..."); system("systemctl restart binkd"); break;
+					case 0: do_poll(); break;
 					case 1: do_backup(); break;
 					case 2: pending = 3; confirm("Restore?"); break;
 					case 3: toast(svc_active("mystic")?"mystic up":"mystic DOWN"); break;
