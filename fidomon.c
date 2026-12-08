@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/statvfs.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <linux/fb.h>
 #include <linux/input.h>
 
@@ -171,23 +172,35 @@ static char uplink_addr[32] = "2:5030/0";
 static char binkd_cfg[128] = "/etc/binkd/binkd.cfg";
 static char log_dir[64] = "/srv/log";
 
-static void load_cfg(const char *path) {
+static char *trim(char *s) {                 // убрать пробелы/\r по краям (CRLF-конфиги)
+	while (*s == ' ' || *s == '\t') s++;
+	size_t l = strlen(s);
+	while (l && (s[l-1] == ' ' || s[l-1] == '\t' || s[l-1] == '\r' || s[l-1] == '\n')) s[--l] = 0;
+	return s;
+}
+
+static int load_cfg(const char *path) {
 	FILE *f = fopen(path, "r");
-	if (!f) return;
-	char line[256];
-	while (fgets(line, sizeof line, f)) {
-		char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+	if (!f) {                                // без конфига молча работать с чужим адресом нельзя
+		fprintf(stderr, "warn: %s: %s (using built-in defaults)\n", path, strerror(errno));
+		return -1;
+	}
+	char buf[256];
+	while (fgets(buf, sizeof buf, f)) {
+		char *line = trim(buf);
 		if (line[0] == '#' || line[0] == 0) continue;
 		char *eq = strchr(line, '=');
 		if (!eq) continue;
 		*eq = 0;
-		const char *key = line, *val = eq + 1;
+		const char *key = trim(line), *val = trim(eq + 1);
 		if      (!strcmp(key, "NODE_ADDR"))   snprintf(nodeaddr,   sizeof nodeaddr,   "%s", val);
 		else if (!strcmp(key, "UPLINK_ADDR")) snprintf(uplink_addr,sizeof uplink_addr,"%s", val);
 		else if (!strcmp(key, "BINKD_CFG"))   snprintf(binkd_cfg,  sizeof binkd_cfg,  "%s", val);
 		else if (!strcmp(key, "LOG_DIR"))     snprintf(log_dir,    sizeof log_dir,    "%s", val);
+		else fprintf(stderr, "warn: %s: unknown key %s\n", path, key);
 	}
 	fclose(f);
+	return 0;
 }
 
 static int run(const char *cmd, char *out, size_t n) {
@@ -342,27 +355,51 @@ static void draw_menu(int sel, int top) {
 static void toast(const char *msg) {
 	cls(); text(0, 2, msg, 0); fb_flush(0, 0); sleep(1);
 }
-static void spawn(const char *shcmd) {       // запустить фоново, не блокируя UI
+/* Фоновые задания (poll/backup/restore). Одновременно - только одно: два
+ * параллельных fido-backup/fido-restore могут испортить бэкап. Без shell:
+ * значения из конфига идут в argv как есть (пробелы/спецсимволы безопасны,
+ * нет обрезки длинной командной строки). Лог открываем сами: если LOG_DIR
+ * недоступен, задание всё равно запускается (вывод в /dev/null), а на экране
+ * видно предупреждение - раньше sh молча не запускал команду вовсе. */
+static pid_t job_pid = 0;
+
+static void reap_job(void) {                 // зовётся из главного цикла: без зомби
+	if (job_pid > 0 && waitpid(job_pid, NULL, WNOHANG) == job_pid) job_pid = 0;
+}
+static void spawn_job(const char *what, const char *logname, char *const argv[]) {
+	reap_job();
+	if (job_pid > 0) { toast("busy"); return; }
+	char logpath[128];
+	snprintf(logpath, sizeof logpath, "%s/%s", log_dir, logname);
+	mkdir(log_dir, 0755);                    // EEXIST - норма
+	int fd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+	int logged = fd >= 0;
+	if (!logged) fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
 	pid_t pid = fork();
+	if (pid < 0) { if (fd >= 0) close(fd); toast("fork failed"); return; }
 	if (pid == 0) {
 		setsid();
-		execl("/bin/sh", "sh", "-c", shcmd, (char*)NULL);
+		if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+		execvp(argv[0], argv);
 		_exit(127);
 	}
+	job_pid = pid;
+	if (fd >= 0) close(fd);
+	toast(logged ? what : "no log dir!");
 }
 static void do_backup(void) {
-	toast("backup...");
-	char cmd[160];
-	snprintf(cmd, sizeof cmd, "fido-backup >%s/backup.log 2>&1", log_dir);
-	spawn(cmd);
+	char *argv[] = { "fido-backup", NULL };
+	spawn_job("backup...", "backup.log", argv);
+}
+static void do_restore(void) {
+	char *argv[] = { "fido-restore", NULL };
+	spawn_job("restoring", "restore.log", argv);
 }
 static void do_poll(void) {
-	toast("polling...");
-	char cmd[256];
-	snprintf(cmd, sizeof cmd,
-		"binkd -c -p -P %s@fidonet %s >%s/poll.log 2>&1",
-		uplink_addr, binkd_cfg, log_dir);
-	spawn(cmd);
+	char target[48];
+	snprintf(target, sizeof target, "%s@fidonet", uplink_addr);
+	char *argv[] = { "binkd", "-c", "-p", "-P", target, binkd_cfg, NULL };
+	spawn_job("polling...", "poll.log", argv);
 }
 static int confirm(const char *what) {
 	cls(); text(0, 1, what, 0); text(0, 3, "A=yes", 0); text(0, 4, "B=no", 0);
@@ -377,8 +414,9 @@ static void on_sig(int s) { (void)s; stop = 1; }
 int main(int argc, char **argv) {
 	const char *fbdev = "/dev/fb0", *indev = "/dev/input/event0";
 	const char *cfgpath = "/etc/fidomon/fidomon.cfg";
-	for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-c") && i+1 < argc) cfgpath = argv[++i];
-	load_cfg(cfgpath);
+	int cfg_explicit = 0;
+	for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-c") && i+1 < argc) { cfgpath = argv[++i]; cfg_explicit = 1; }
+	if (load_cfg(cfgpath) < 0 && cfg_explicit) return 1;   // явно указанный -c обязан читаться
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-t")) test_mode = 1;
 		else if (!strcmp(argv[i], "-c") && i+1 < argc) i++;    // уже обработано выше
@@ -415,6 +453,7 @@ int main(int argc, char **argv) {
 		int ready = in >= 0 ? poll(&p, 1, poll_ms) : (usleep(poll_ms * 1000), 0);
 		int pressed = 0, code = 0;
 
+		reap_job();
 		long t = now_ms(), dt = t - last_ms; last_ms = t;
 		g_tick = t / 1000;
 
@@ -431,12 +470,7 @@ int main(int argc, char **argv) {
 			idle_ms = 0;
 			if (pending) {                               // ждём подтверждения
 				if (code == BTN_A) {
-					if (pending == 3) {
-						toast("restoring");
-						char cmd[160];
-						snprintf(cmd, sizeof cmd, "fido-restore >%s/restore.log 2>&1", log_dir);
-						spawn(cmd);
-					}
+					if (pending == 3) do_restore();
 					else { toast(pending==1?"rebooting":"halting");
 					       system(pending==1?"systemctl reboot":"systemctl poweroff"); }
 				}

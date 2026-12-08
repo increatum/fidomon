@@ -34,16 +34,19 @@
 0. Poll mail — реальный исходящий звонок аплинку: `binkd -c -p -P <uplink>@fidonet <binkd.cfg>`
 1. Backup — запускает `fido-backup` в фоне (без подтверждения)
 2. Restore — требует подтверждения (A = да), запускает `fido-restore` в фоне
-3. Mystic status — показать up/down
-4. IP — текущий wlan0 IP
-5. Node address — показать адрес узла
+3. Services — статус mystic: up/down
+4. Network — текущий wlan0 IP
+5. Info — адрес узла
 6. Reboot — требует подтверждения (A = да, любая другая = отмена)
 7. Power off — требует подтверждения
 8. Exit — закрыть меню
 
 Backup/Restore/Poll пишут вывод в `$LOG_DIR/{backup,restore,poll}.log`
-через non-blocking `spawn()` (`fork()+setsid()+execl()`) — UI не виснет,
-даже если сам скрипт зависнет.
+через non-blocking `spawn_job()` (`fork()+setsid()+execvp()`, без shell) —
+UI не виснет, даже если сам скрипт зависнет. Одновременно работает только
+одно задание (повторное нажатие → `busy`). Если `LOG_DIR` недоступен,
+задание всё равно запускается, но без лога (на экране `no log dir!`).
+Задания переживают stop/restart `fidomon.service` (`KillMode=process`).
 
 `binkd -c -p -P` (client-only, poll, quit-when-empty) не конфликтует с
 уже запущенным `binkd.service` за bind на 24554 — сервис держит только
