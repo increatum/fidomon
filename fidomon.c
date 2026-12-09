@@ -214,7 +214,7 @@ static const char *svc_mailer(void) { return monode ? "momail"  : "binkd";  }
 static const char *svc_bbs(void)    { return monode ? "avocado" : "mystic"; }
 static const char *linklog(void) {
 	if (link_log[0]) return link_log;
-	return monode ? "/etc/monode/data/logs/momail.log" : "/srv/log/binkd.log";
+	return "/srv/log/binkd.log";
 }
 
 static void toast(const char *msg);
@@ -265,13 +265,28 @@ static int json_num(const char *js, const char *key, long *v) {
 	const char *p = strstr(js, k); if (!p) return -1;
 	*v = strtol(p + strlen(k), NULL, 10); return 0;
 }
-static struct { int ok, muted; long scan_in; char up[24]; long at; } ms = { .at = -100 };
+static struct { int ok, muted; long scan_in; char up[24]; char last[8]; long at; } ms = { .at = -100 };
+/* recent_sessions - новые первыми: время конца первой завершённой сессии
+ * (UTC в API) -> HH:MM по локальному времени */
+static void last_session(const char *js, char *out, size_t n) {
+	snprintf(out, n, "--:--");
+	const char *rs = strstr(js, "\"recent_sessions\""); if (!rs) return;
+	const char *p = strstr(rs, "\"state\":\"Finished\""); if (!p) return;
+	p = strstr(p, "\"end_time\":\""); if (!p) return;
+	struct tm tm = {0};
+	if (sscanf(p + 12, "%4d-%2d-%2dT%2d:%2d:%2d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+	           &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) return;
+	tm.tm_year -= 1900; tm.tm_mon -= 1;
+	time_t t = timegm(&tm); struct tm lt; localtime_r(&t, &lt);
+	snprintf(out, n, "%02d:%02d", lt.tm_hour, lt.tm_min);
+}
 static void mailer_status(int force) {      // кэш на 3 с: curl на каждый кадр не нужен
 	if (!monode || (!force && g_tick - ms.at < 3)) return;
 	ms.at = g_tick;
-	char buf[8192];
+	static char buf[65536];                     // recent_sessions бывает длинным
 	ms.ok = api("/api/status", NULL, buf, sizeof buf) == 0 && strstr(buf, "\"address\"");
-	if (!ms.ok) return;
+	if (!ms.ok) { snprintf(ms.last, sizeof ms.last, "--:--"); return; }
+	last_session(buf, ms.last, sizeof ms.last);
 	ms.muted = strstr(buf, "\"muted\":true") != NULL;
 	if (json_num(buf, "next_scan_in", &ms.scan_in)) ms.scan_in = -1;
 	if (json_str(buf, "uptime", ms.up, sizeof ms.up)) snprintf(ms.up, sizeof ms.up, "?");
@@ -346,11 +361,13 @@ static int count_regular(const char *dir) {   // только файлы, без
 }
 /* время последней успешной сессии, HH:MM */
 static void link_last(char *b, size_t n) {
-	char cmd[256];
-	if (monode)   // 2026/12/09 17:06:03 SESSION OUT 2:5030/731 OK ...
-		snprintf(cmd, sizeof cmd, "awk '/ SESSION .* OK /{t=$2} END{print substr(t,1,5)}' '%s' 2>/dev/null", linklog());
-	else          // + 09 Dec 16:46:23 [3938] done (to 2:5030/731@fidonet, OK, ...
-		snprintf(cmd, sizeof cmd, "awk '/ done /{t=$4} END{print substr(t,1,5)}' '%s' 2>/dev/null", linklog());
+	if (monode) {          // из API (recent_sessions), лог не читаем
+		mailer_status(0);
+		snprintf(b, n, "%s", ms.last[0] ? ms.last : "--:--");
+		return;
+	}
+	char cmd[256];         // + 09 Dec 16:46:23 [3938] done (to 2:5030/731@fidonet, OK, ...
+	snprintf(cmd, sizeof cmd, "awk '/ done /{t=$4} END{print substr(t,1,5)}' '%s' 2>/dev/null", linklog());
 	run(cmd, b, n);
 	if (!b[0]) snprintf(b, n, "--:--");
 }
