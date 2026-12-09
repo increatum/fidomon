@@ -22,45 +22,81 @@
   | B      | 109 |
   | Center (Enter) | 288 |
 
+## Бэкенды
+
+`BACKEND=` в `fidomon.cfg` выбирает, с каким софтом узла работает табло:
+
+- `binkd` (по умолчанию) — Mystic BBS + binkd (Edison #1).
+- `monode` — momail (мейлер) + avocado (BBS). Статус, mute и rescan берутся
+  через HTTP API momail (`/api/status`, `/api/control` на 127.0.0.1);
+  `api_token`/`api_port` читаются из `MONODE_CFG` (`node.yaml`).
+
+Неизвестное значение `BACKEND` → предупреждение в stderr, остаётся binkd.
+
 ## Экраны (стрелки Left/Right листают)
 
-0. **Node** — адрес узла, аптайм, диск
-1. **Link** — статус binkd / последний полл
+0. **Node** — адрес узла, статус BBS (mystic/avocado), число файлов во
+   входящих (`IN`), статус мейлера. В режиме monode ещё аптайм momail и
+   время до следующего скана (или `MUTED`); `api --`, если API не отвечает.
+1. **Link** — статус мейлера, время последней сессии (`last`; binkd — из
+   `LINK_LOG`, monode — из `recent_sessions` API), адрес аплинка (бегущая строка)
 2. **Sys**  — CPU/RAM/температура
-3. **Net**  — сетевой статус, бегущая строка для длинных значений
+3. **Net**  — wlan0 IP, SSID (только wifi-сервис connman), адрес ZeroTier
+   (`zt*`), уровень сигнала
 
 ## Меню (Center открывает, B закрывает)
 
-0. Poll mail — реальный исходящий звонок аплинку: `binkd -c -p -P <uplink>@fidonet <binkd.cfg>`
-1. Backup — запускает `fido-backup` в фоне (без подтверждения)
-2. Restore — требует подтверждения (A = да), запускает `fido-restore` в фоне
-3. Services — статус mystic: up/down
-4. Network — текущий wlan0 IP
-5. Info — адрес узла
-6. Reboot — требует подтверждения (A = да, любая другая = отмена)
-7. Power off — требует подтверждения
-8. Exit — закрыть меню
+- Poll now — исходящий звонок аплинку:
+  - binkd: `binkd -c -p -P <uplink>@fidonet <binkd.cfg>`
+  - monode: `momail -c <MONODE_CFG> -q <uplink>` от пользователя `monode`
+    (poll-файл в outbound должен принадлежать владельцу; звонит сам демон)
+- Mute / Unmute, Rescan, Reload cfg — **только monode**, через `/api/control`
+  (`mute`/`unmute`, `force_scan`, `reload_config`)
+- Backup — запускает `fido-backup` в фоне (без подтверждения)
+- Restore — требует подтверждения (A = да), запускает `fido-restore` в фоне
+- Services — статус BBS и мейлера: up/DN
+- Network — текущий wlan0 IP
+- Info — адрес узла
+- Reboot — требует подтверждения (A = да, любая другая = отмена)
+- Power off — требует подтверждения
+- Exit — закрыть меню
 
 Backup/Restore/Poll пишут вывод в `$LOG_DIR/{backup,restore,poll}.log`
 через non-blocking `spawn_job()` (`fork()+setsid()+execvp()`, без shell) —
 UI не виснет, даже если сам скрипт зависнет. Одновременно работает только
 одно задание (повторное нажатие → `busy`). Если `LOG_DIR` недоступен,
 задание всё равно запускается, но без лога (на экране `no log dir!`).
-Задания переживают stop/restart `fidomon.service` (`KillMode=process`).
+Ошибки запуска (нет бинарника, нет пользователя `monode`) пишутся в тот же
+лог. Задания переживают stop/restart `fidomon.service` (`KillMode=process`).
 
 `binkd -c -p -P` (client-only, poll, quit-when-empty) не конфликтует с
 уже запущенным `binkd.service` за bind на 24554 — сервис держит только
 сервер-часть, клиентский вызов идёт отдельным короткоживущим процессом.
 
+Вызовы API momail идут через `curl -K -` (параметры и токен — через stdin,
+в `ps` токен не виден), таймаут 1 с. Если API не ответил, фоновый опрос
+статуса повторяется не чаще раза в 30 с, чтобы зависший momail не тормозил UI.
+
 ## Конфигурация
 
-Параметры (адрес узла, адрес аплинка, путь к `binkd.cfg`, каталог логов)
-читаются из `/etc/fidomon/fidomon.cfg` (формат `KEY=VALUE`, см.
-`fidomon.cfg.sample` в этом репозитории). Реальный `fidomon.cfg` узел-специфичен
+Параметры читаются из `/etc/fidomon/fidomon.cfg` (формат `KEY=VALUE`, см.
+`fidomon.cfg.sample` в этом репозитории):
+
+| Ключ | Назначение |
+|---|---|
+| `NODE_ADDR`   | адрес узла |
+| `UPLINK_ADDR` | аплинк для Poll now и экрана Link |
+| `BACKEND`     | `binkd` или `monode` |
+| `BINKD_CFG`   | конфиг binkd для poll (binkd) |
+| `MONODE_CFG`  | `node.yaml` momail (monode) |
+| `LINK_LOG`    | лог binkd для `last` (binkd; по умолчанию `/srv/log/binkd.log`) |
+| `LOG_DIR`     | куда писать логи backup/restore/poll |
+
+Реальный `fidomon.cfg` узел-специфичен
 и в git не хранится — он входит в `fido-backup`/`fido-restore` (SD-карта,
 переживает перепрошивку eMMC). CLI-флаг `-c <path>` переопределяет путь к
 конфигу, остальные флаги (`-a`, `-f`, `-i`, `-t`) переопределяют отдельные
-значения поверх файла.
+значения поверх файла. `-s N` — стартовый экран (0–3), для отладки.
 
 ## Таймауты простоя
 

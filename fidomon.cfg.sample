@@ -6,10 +6,20 @@
 NODE_ADDR=2:5030/165
 
 # Адрес аплинка, которому звонит "Poll now" из меню
-UPLINK_ADDR=2:5030/0
+UPLINK_ADDR=2:5030/731
 
-# Конфиг binkd, используемый при poll
-BINKD_CFG=/etc/binkd/binkd.cfg
+# Мейлер: binkd (Mystic + binkd) или monode (momail/avocado)
+BACKEND=monode
+
+# monode: конфиг узла; Poll now делает `momail -c MONODE_CFG -q UPLINK_ADDR`
+MONODE_CFG=/etc/monode/node.yaml
+
+# binkd: конфиг, используемый при poll
+#BINKD_CFG=/etc/binkd/binkd.cfg
+
+# Лог binkd для "last" на экране LINK (только BACKEND=binkd;
+# monode берёт время последней сессии из API momail)
+#LINK_LOG=/srv/log/binkd.log
 
 # Куда писать логи backup/restore/poll (SD-карта, переживает перепрошивку eMMC)
 LOG_DIR=/srv/log
