@@ -19,6 +19,7 @@
 #include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <grp.h>
 #include <linux/fb.h>
 #include <linux/input.h>
 
@@ -202,7 +203,12 @@ static int load_cfg(const char *path) {
 		else if (!strcmp(key, "UPLINK_ADDR")) snprintf(uplink_addr,sizeof uplink_addr,"%s", val);
 		else if (!strcmp(key, "BINKD_CFG"))   snprintf(binkd_cfg,  sizeof binkd_cfg,  "%s", val);
 		else if (!strcmp(key, "LOG_DIR"))     snprintf(log_dir,    sizeof log_dir,    "%s", val);
-		else if (!strcmp(key, "BACKEND"))     monode = !strcmp(val, "monode");
+		else if (!strcmp(key, "BACKEND")) {
+			if      (!strcmp(val, "monode")) monode = 1;
+			else if (!strcmp(val, "binkd"))  monode = 0;
+			else fprintf(stderr, "warn: %s: BACKEND=%s unknown (binkd|monode), using %s\n",
+			             path, val, monode ? "monode" : "binkd");
+		}
 		else if (!strcmp(key, "MONODE_CFG"))  snprintf(monode_cfg, sizeof monode_cfg, "%s", val);
 		else if (!strcmp(key, "LINK_LOG"))    snprintf(link_log,   sizeof link_log,   "%s", val);
 		else fprintf(stderr, "warn: %s: unknown key %s\n", path, key);
@@ -233,25 +239,64 @@ static void load_monode_api(void) {          // api_token/api_port из node.yam
 		} else if (!strncmp(l, "api_port:", 9)) api_port = atoi(trim(l + 9));
 	}
 	fclose(f);
-	for (char *c = api_token; *c; c++)      // токен идёт в командную строку curl
+	for (char *c = api_token; *c; c++)      // токен идёт в кавычках в конфиг curl
 		if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.'))
 			{ api_token[0] = 0; break; }
 }
+/* curl без shell; параметры (с токеном) идут конфигом через stdin (-K -),
+ * а не в argv - иначе токен виден любому пользователю в ps / /proc/PID/cmdline.
+ * Конфиг крошечный (< PIPE_BUF) и пишется в pipe ДО fork: читатель ещё жив,
+ * так что ни блокировки, ни SIGPIPE. */
+static int curl_cfg(const char *cfg, char *out, size_t n) {
+	int in[2], o[2];
+	if (pipe2(in, O_CLOEXEC)) return -1;
+	if (pipe2(o, O_CLOEXEC)) { close(in[0]); close(in[1]); return -1; }
+	size_t len = strlen(cfg);
+	int wrote = write(in[1], cfg, len) == (ssize_t)len;
+	close(in[1]);
+	pid_t pid = wrote ? fork() : -1;
+	if (pid == 0) {
+		int nul = open("/dev/null", O_WRONLY);
+		dup2(in[0], 0); dup2(o[1], 1); if (nul >= 0) dup2(nul, 2);
+		execlp("curl", "curl", "-s", "-K", "-", (char *)NULL);
+		_exit(127);
+	}
+	close(in[0]); close(o[1]);
+	if (pid < 0) { close(o[0]); return -1; }
+	size_t r = 0; ssize_t k;
+	while (r + 1 < n && ((k = read(o[0], out + r, n - 1 - r)) > 0 || (k < 0 && errno == EINTR)))
+		if (k > 0) r += k;
+	out[r] = 0;
+	close(o[0]);
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) ;
+	return r ? 0 : -1;
+}
+/* Если API завис (принимает соединение, но молчит) - каждый вызов держит UI
+ * до max-time. Поэтому таймаут короткий, а после сбоя фоновые опросы
+ * (mailer_status без force) делаем не чаще раза в API_BACKOFF секунд. */
+#define API_BACKOFF 30
+static long api_failed_at = -1000;
 /* body == NULL - GET, иначе POST JSON. Ответ целиком в out. */
 static int api(const char *path, const char *body, char *out, size_t n) {
 	out[0] = 0;
 	if (!api_token[0]) load_monode_api();
 	if (!api_token[0]) return -1;
-	char cmd[512];
-	if (body) snprintf(cmd, sizeof cmd, "curl -s -m 3 -X POST -H 'Authorization: Bearer %s' "
-		"-H 'Content-Type: application/json' -d '%s' http://127.0.0.1:%d%s 2>/dev/null",
-		api_token, body, api_port, path);
-	else snprintf(cmd, sizeof cmd, "curl -s -m 3 -H 'Authorization: Bearer %s' "
-		"http://127.0.0.1:%d%s 2>/dev/null", api_token, api_port, path);
-	FILE *f = popen(cmd, "r"); if (!f) return -1;
-	size_t r = fread(out, 1, n - 1, f); out[r] = 0;
-	pclose(f);
-	return r ? 0 : -1;
+	char cfg[512];
+	int l = snprintf(cfg, sizeof cfg,
+		"url = \"http://127.0.0.1:%d%s\"\nmax-time = 1\n"
+		"header = \"Authorization: Bearer %s\"\n", api_port, path, api_token);
+	if (body) {
+		l += snprintf(cfg + l, sizeof cfg - l, "header = \"Content-Type: application/json\"\ndata = \"");
+		for (const char *c = body; *c && l < (int)sizeof cfg - 8; c++) {   // экранируем для конфига curl
+			if (*c == '"' || *c == '\\') cfg[l++] = '\\';
+			cfg[l++] = *c;
+		}
+		l += snprintf(cfg + l, sizeof cfg - l, "\"\n");
+	}
+	if (l >= (int)sizeof cfg) return -1;
+	int rc = curl_cfg(cfg, out, n);
+	if (rc) api_failed_at = g_tick;
+	return rc;
 }
 static int json_str(const char *js, const char *key, char *out, size_t n) {
 	char k[48]; snprintf(k, sizeof k, "\"%s\":\"", key);
@@ -281,7 +326,7 @@ static void last_session(const char *js, char *out, size_t n) {
 	snprintf(out, n, "%02d:%02d", lt.tm_hour, lt.tm_min);
 }
 static void mailer_status(int force) {      // кэш на 3 с: curl на каждый кадр не нужен
-	if (!monode || (!force && g_tick - ms.at < 3)) return;
+	if (!monode || (!force && (g_tick - ms.at < 3 || g_tick - api_failed_at < API_BACKOFF))) return;
 	ms.at = g_tick;
 	static char buf[65536];                     // recent_sessions бывает длинным
 	ms.ok = api("/api/status", NULL, buf, sizeof buf) == 0 && strstr(buf, "\"address\"");
@@ -524,8 +569,15 @@ static int lookup_user(const char *name, uid_t *uid, gid_t *gid) {
 	char line[256]; size_t nl = strlen(name); int rc = -1;
 	while (fgets(line, sizeof line, f)) {
 		if (strncmp(line, name, nl) || line[nl] != ':') continue;
-		unsigned long u, g;
-		if (sscanf(line + nl, ":%*[^:]:%lu:%lu:", &u, &g) == 2) { *uid = u; *gid = g; rc = 0; }
+		char *pw = line + nl + 1, *p = strchr(pw, ':');   // поле пароля может быть пустым
+		char *e1, *e2;
+		if (p) {
+			unsigned long u = strtoul(p + 1, &e1, 10);
+			if (e1 != p + 1 && *e1 == ':') {
+				unsigned long g = strtoul(e1 + 1, &e2, 10);
+				if (e2 != e1 + 1 && *e2 == ':') { *uid = u; *gid = g; rc = 0; }
+			}
+		}
 		break;
 	}
 	fclose(f); return rc;
@@ -549,10 +601,18 @@ static void spawn_job_as(const char *what, const char *logname, char *const argv
 		setsid();
 		if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
 		if (user) {                          // poll-файлы должны принадлежать владельцу outbound
-			uid_t u; gid_t g;
-			if (lookup_user(user, &u, &g) || setgid(g) || setuid(u)) _exit(126);
+			uid_t u; gid_t g;               // причину пишем в лог задания, а не молча _exit
+			if (lookup_user(user, &u, &g)) {
+				fprintf(stderr, "fidomon: user '%s' not found in /etc/passwd\n", user); _exit(126);
+			}
+			// setgroups - иначе дочерний процесс сохранит доп. группы root (gid 0)
+			if (setgroups(0, NULL) || setgid(g) || setuid(u)) {
+				fprintf(stderr, "fidomon: drop to %s (%u:%u): %s\n", user,
+				        (unsigned)u, (unsigned)g, strerror(errno)); _exit(126);
+			}
 		}
 		execvp(argv[0], argv);
+		fprintf(stderr, "fidomon: exec %s: %s\n", argv[0], strerror(errno));
 		_exit(127);
 	}
 	job_pid = pid;
@@ -599,7 +659,7 @@ int main(int argc, char **argv) {
 	if (load_cfg(cfgpath) < 0 && cfg_explicit) return 1;   // явно указанный -c обязан читаться
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-t")) test_mode = 1;
-		else if (!strcmp(argv[i], "-s") && i+1 < argc) start_screen = atoi(argv[++i]) % 4;
+		else if (!strcmp(argv[i], "-s") && i+1 < argc) start_screen = ((atoi(argv[++i]) % 4) + 4) % 4;
 		else if (!strcmp(argv[i], "-c") && i+1 < argc) i++;    // уже обработано выше
 		else if (!strcmp(argv[i], "-f") && i+1 < argc) fbdev = argv[++i];
 		else if (!strcmp(argv[i], "-i") && i+1 < argc) indev = argv[++i];
