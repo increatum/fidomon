@@ -668,7 +668,7 @@ int main(int argc, char **argv) {
 					case M_MUTE:   if (ms.muted) mailer_ctl("unmute", "unmuted");
 					               else          mailer_ctl("mute",   "muted");
 					               break;
-					case M_SCAN:   mailer_ctl("scan", "rescan"); break;
+					case M_SCAN:   mailer_ctl("force_scan", "rescan"); break;
 					case M_RELOAD: mailer_ctl("reload_config", "reloaded"); break;
 					case M_BACKUP: do_backup(); break;
 					case M_RESTORE: pending = 3; confirm("Restore?"); break;
