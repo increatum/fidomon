@@ -1,25 +1,19 @@
 # fidomon.cfg.sample — пример конфига; реальный живёт в /etc/fidomon/fidomon.cfg
 # и НЕ хранится в git (специфичен для конкретного узла). При перепрошивке
 # восстанавливается из бэкапа (см. fido-backup/fido-restore).
+#
+# Почти всё fidomon берёт из node.yaml узла monode; здесь - только путь к нему
+# и то, что хочется переопределить. Ключи binkd-версии (BACKEND, BINKD_CFG,
+# LINK_LOG) больше не нужны: о них будет предупреждение в журнале.
 
-# Свой адрес узла (показывается на экране/в меню)
-NODE_ADDR=2:5030/165
-
-# Адрес аплинка, которому звонит "Poll now" из меню
-UPLINK_ADDR=2:5030/731
-
-# Мейлер: binkd (Mystic + binkd) или monode (momail/avocado)
-BACKEND=monode
-
-# monode: конфиг узла; Poll now делает `momail -c MONODE_CFG -q UPLINK_ADDR`
+# Конфиг узла monode: адрес, аплинк, inbound, API momail (api_port, api_token)
 MONODE_CFG=/etc/monode/node.yaml
 
-# binkd: конфиг, используемый при poll
-#BINKD_CFG=/etc/binkd/binkd.cfg
+# Адрес узла на экране. По умолчанию - первый из node.addresses
+#NODE_ADDR=2:5030/165
 
-# Лог binkd для "last" на экране LINK (только BACKEND=binkd;
-# monode берёт время последней сессии из API momail)
-#LINK_LOG=/srv/log/binkd.log
+# Кому "Poll now" ставит poll. По умолчанию - первый link с блоком mailer
+#UPLINK_ADDR=2:5030/731
 
-# Куда писать логи backup/restore/poll (SD-карта, переживает перепрошивку eMMC)
+# Куда писать логи backup/restore (SD-карта, переживает перепрошивку eMMC)
 LOG_DIR=/srv/log
