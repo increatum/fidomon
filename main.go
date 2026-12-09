@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// version задаётся при сборке релиза: -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
 func logf(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) }
 
 // realEnv - Env для UI поверх настоящего momail, systemd и /proc.
@@ -55,7 +58,12 @@ func run() int {
 	fbDev := flag.String("f", "/dev/fb0", "framebuffer `device`")
 	inDev := flag.String("i", "/dev/input/event0", "joystick `device`")
 	nodeAddr := flag.String("a", "", "node `address` (overrides config and node.yaml)")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("fidomon " + version)
+		return 0
+	}
 	if flag.NArg() > 0 {
 		flag.Usage()
 		return 2

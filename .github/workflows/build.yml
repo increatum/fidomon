@@ -1,0 +1,84 @@
+name: Build and Release
+
+# push/PR: тесты и сборка (артефакты в Actions).
+# тег v*: то же + GitHub Release с архивами и SHA256SUMS.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: vet
+        run: go vet ./... && GOARCH=386 go vet ./...
+      - name: test (amd64, race)
+        run: go test -race ./...
+      - name: test (386)
+        run: GOARCH=386 go test ./...
+
+  build:
+    name: Build linux/${{ matrix.arch }}
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Intel Edison: amd64 (64-bit образ) или 386 (32-bit, uname -m = i686)
+        arch: [ amd64, "386" ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and package
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: 0
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || VERSION="$(git rev-parse --short HEAD)"
+          PKG="fidomon-linux-${{ matrix.arch }}"
+          mkdir -p "$PKG" dist
+          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$PKG/fidomon" .
+          cp fidomon.service fidomon.cfg.sample README.md LICENSE "$PKG/"
+          tar -czf "dist/$PKG.tar.gz" --owner=0 --group=0 "$PKG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fidomon-linux-${{ matrix.arch }}
+          path: dist/fidomon-linux-${{ matrix.arch }}.tar.gz
+
+  release:
+    name: Create Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: cd artifacts && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

@@ -115,6 +115,55 @@ make test       # тесты на amd64 и 386
 Используется в составе Yocto-слоя `meta-fido` (рецепт `fidomon_git.bb`),
 собирается на хосте g4 в контейнере `golded-build`.
 
+## Релизы (готовые бинарники)
+
+GitHub Actions (`.github/workflows/build.yml`, как у momail): на каждый push
+в `main` и PR — gofmt, vet, тесты (amd64 с `-race` и 386) и сборка; на тег
+`v*` — ещё и GitHub Release:
+
+| Файл | Для |
+|---|---|
+| `fidomon-linux-amd64.tar.gz` | 64-bit образ Edison (`uname -m`: `x86_64`) |
+| `fidomon-linux-386.tar.gz`   | 32-bit образ (`i686`) |
+| `SHA256SUMS`                 | контрольные суммы (для `SRC_URI[...sha256sum]`) |
+
+В архиве каталог `fidomon-linux-<arch>/`: статический `fidomon`,
+`fidomon.service`, `fidomon.cfg.sample`, `README.md`, `LICENSE`.
+Версия вшита: `fidomon -version`. Тег с дефисом (`v0.2.0-rc1`) — pre-release.
+
+Выпустить версию:
+
+```
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+### Рецепт Yocto: бинарник из релиза вместо сборки
+
+Шаблон `recipes-fido/fidomon/fidomon-bin_0.1.0.bb` для `meta-fido`
+(суммы — из `SHA256SUMS` релиза; Go в образе и на хосте сборки не нужен):
+
+```
+SUMMARY = "FidoNet node status panel (prebuilt)"
+LICENSE = "MIT"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=43f8c6b1491f69058b223f8aed22d20c"
+
+FIDOMON_ARCH = "${@ {'x86_64': 'amd64'}.get(d.getVar('TARGET_ARCH'), '386')}"
+SRC_URI = "https://github.com/increatum/fidomon/releases/download/v${PV}/fidomon-linux-${FIDOMON_ARCH}.tar.gz;name=${FIDOMON_ARCH}"
+SRC_URI[amd64.sha256sum] = "<из SHA256SUMS>"
+SRC_URI[386.sha256sum]   = "<из SHA256SUMS>"
+S = "${WORKDIR}/fidomon-linux-${FIDOMON_ARCH}"
+
+inherit systemd
+SYSTEMD_SERVICE:${PN} = "fidomon.service"
+RCONFLICTS:${PN} = "fidomon"
+INSANE_SKIP:${PN} += "already-stripped ldflags"
+
+do_install() {
+    install -Dm0755 ${S}/fidomon ${D}${bindir}/fidomon
+    install -Dm0644 ${S}/fidomon.service ${D}${systemd_system_unitdir}/fidomon.service
+}
+```
+
 ## История критичных багов
 
 - До исправления в декабре 2026: код использовал стандартные линуксовые

@@ -2,10 +2,11 @@
 # Статический бинарник без cgo.
 GOARCH ?= amd64
 BIN    ?= fidomon
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 .PHONY: build test vet clean
 build:
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags='-s -w' -o $(BIN) .
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags='-s -w -X main.version=$(VERSION)' -o $(BIN) .
 
 test:
 	go test ./...
