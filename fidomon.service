@@ -9,7 +9,7 @@ ExecStartPre=/bin/sh -c 'echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null |
 ExecStart=/usr/bin/fidomon
 Restart=always
 RestartSec=5
-# fido-backup/fido-restore/binkd-poll запускаются из меню фоново и должны
+# fido-backup/fido-restore запускаются из меню фоново и должны
 # пережить stop/restart самого fidomon (иначе полу-восстановленный узел).
 # По умолчанию (control-group) systemd убил бы их вместе с панелью.
 KillMode=process

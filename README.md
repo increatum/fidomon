@@ -1,6 +1,6 @@
 # fidomon
 
-Статусное табло FidoNet-узла на Intel Edison (SparkFun OLED Block, SSD1306,
+Статусное табло FidoNet-узла monode на Intel Edison (SparkFun OLED Block, SSD1306,
 64×48 px, 1bpp, SPI `fb_ssd1306`) и джойстике gpio-keys.
 
 ## Железо
@@ -22,93 +22,95 @@
   | B      | 109 |
   | Center (Enter) | 288 |
 
-## Бэкенды
+## Что показывает
 
-`BACKEND=` в `fidomon.cfg` выбирает, с каким софтом узла работает табло:
+Табло узла **monode**: мейлер momail, BBS avocado (поддержка binkd/Mystic
+удалена вместе с версией на C — она в истории git до ветки `go-port`).
+Статус, mute, rescan и poll идут через HTTP API momail (`/api/status`,
+`/api/control`); порт, токен и адрес API берутся из `node.yaml`.
 
-- `binkd` (по умолчанию) — Mystic BBS + binkd (Edison #1).
-- `monode` — momail (мейлер) + avocado (BBS). Статус, mute и rescan берутся
-  через HTTP API momail (`/api/status`, `/api/control` на 127.0.0.1);
-  `api_token`/`api_port` читаются из `MONODE_CFG` (`node.yaml`).
+### Экраны (стрелки Left/Right листают)
 
-Неизвестное значение `BACKEND` → предупреждение в stderr, остаётся binkd.
+0. **Node** — адрес узла, аптайм momail, статус BBS (avocado), число файлов
+   в secure inbound (`IN`), статус мейлера (`MAIL`), время до следующего скана
+   (`scan 42s`), `MUTED` (инверсно) или `api --`, если API не отвечает.
+1. **Link** — состояние мейлера (`idle` / `busy N` — идущие сессии / `off`),
+   время последней *успешной* сессии (`last HH:MM`, местное; старше суток —
+   `Nd`), аплинк (бегущая строка), BinkP-порт, длина outbound-очереди.
+2. **Sys** — аптайм, load average, память, свободно на `/`.
+3. **Net** — IP wlan0, SSID (только подключённый wifi-сервис connman),
+   адрес ZeroTier (`zt*`), уровень сигнала со шкалой.
 
-## Экраны (стрелки Left/Right листают)
+### Меню (Center открывает, B закрывает)
 
-0. **Node** — адрес узла, статус BBS (mystic/avocado), число файлов во
-   входящих (`IN`), статус мейлера. В режиме monode ещё аптайм momail и
-   время до следующего скана (или `MUTED`); `api --`, если API не отвечает.
-1. **Link** — статус мейлера, время последней сессии (`last`; binkd — из
-   `LINK_LOG`, monode — из `recent_sessions` API), адрес аплинка (бегущая строка)
-2. **Sys**  — CPU/RAM/температура
-3. **Net**  — wlan0 IP, SSID (только wifi-сервис connman), адрес ZeroTier
-   (`zt*`), уровень сигнала
-
-## Меню (Center открывает, B закрывает)
-
-- Poll now — исходящий звонок аплинку:
-  - binkd: `binkd -c -p -P <uplink>@fidonet <binkd.cfg>`
-  - monode: `momail -c <MONODE_CFG> -q <uplink>` от пользователя `monode`
-    (poll-файл в outbound должен принадлежать владельцу; звонит сам демон)
-- Mute / Unmute, Rescan, Reload cfg — **только monode**, через `/api/control`
-  (`mute`/`unmute`, `force_scan`, `reload_config`)
-- Backup — запускает `fido-backup` в фоне (без подтверждения)
-- Restore — требует подтверждения (A = да), запускает `fido-restore` в фоне
-- Services — статус BBS и мейлера: up/DN
-- Network — текущий wlan0 IP
+- Poll now — `queue_poll` (normal, как `momail -q`) для аплинка через API:
+  poll-файл создаёт сам momail, со своим владельцем outbound
+- Mute / Unmute, Rescan (`force_scan`), Reload cfg (`reload_config`)
+- Backup — `fido-backup` в фоне (без подтверждения)
+- Restore — подтверждение (A = да), `fido-restore` в фоне
+- Services — статус avocado и momail: up/DN
+- Network — IP wlan0
 - Info — адрес узла
-- Reboot — требует подтверждения (A = да, любая другая = отмена)
-- Power off — требует подтверждения
-- Exit — закрыть меню
+- Reboot, Power off — подтверждение (A = да, любая другая = отмена)
+- Exit
 
-Backup/Restore/Poll пишут вывод в `$LOG_DIR/{backup,restore,poll}.log`
-через non-blocking `spawn_job()` (`fork()+setsid()+execvp()`, без shell) —
-UI не виснет, даже если сам скрипт зависнет. Одновременно работает только
-одно задание (повторное нажатие → `busy`). Если `LOG_DIR` недоступен,
-задание всё равно запускается, но без лога (на экране `no log dir!`).
-Ошибки запуска (нет бинарника, нет пользователя `monode`) пишутся в тот же
-лог. Задания переживают stop/restart `fidomon.service` (`KillMode=process`).
+Ответ API показывается коротко (`poll queued`, `API down`, `API token?`,
+`no api`); подробности — в журнале (`journalctl -u fidomon`). Нажатие
+закрывает сообщение.
 
-`binkd -c -p -P` (client-only, poll, quit-when-empty) не конфликтует с
-уже запущенным `binkd.service` за bind на 24554 — сервис держит только
-сервер-часть, клиентский вызов идёт отдельным короткоживущим процессом.
+Backup/Restore пишут вывод в `$LOG_DIR/{backup,restore}.log`. Одновременно
+работает только одно задание (повторное нажатие → `busy`). Если `LOG_DIR`
+недоступен, задание всё равно запускается, но без лога (`no log dir!`);
+если не нашёлся сам скрипт — `start fail`, причина в логе. Задания
+переживают stop/restart `fidomon.service` (`KillMode=process`).
 
-Вызовы API momail идут через `curl -K -` (параметры и токен — через stdin,
-в `ps` токен не виден), таймаут 1 с. Если API не ответил, фоновый опрос
-статуса повторяется не чаще раза в 30 с, чтобы зависший momail не тормозил UI.
+Ничего на экране не ждёт сети или внешних команд: API momail и системные
+данные (systemctl, connmanctl) опрашиваются в фоне с таймаутами, пока
+экран не спит; зависший momail не подвешивает табло.
 
 ## Конфигурация
 
-Параметры читаются из `/etc/fidomon/fidomon.cfg` (формат `KEY=VALUE`, см.
-`fidomon.cfg.sample` в этом репозитории):
+`/etc/fidomon/fidomon.cfg` (формат `KEY=VALUE`, см. `fidomon.cfg.sample`):
 
-| Ключ | Назначение |
-|---|---|
-| `NODE_ADDR`   | адрес узла |
-| `UPLINK_ADDR` | аплинк для Poll now и экрана Link |
-| `BACKEND`     | `binkd` или `monode` |
-| `BINKD_CFG`   | конфиг binkd для poll (binkd) |
-| `MONODE_CFG`  | `node.yaml` momail (monode) |
-| `LINK_LOG`    | лог binkd для `last` (binkd; по умолчанию `/srv/log/binkd.log`) |
-| `LOG_DIR`     | куда писать логи backup/restore/poll |
+| Ключ | Назначение | По умолчанию |
+|---|---|---|
+| `MONODE_CFG`  | `node.yaml` узла | `/etc/monode/node.yaml` |
+| `NODE_ADDR`   | адрес на экране | `node.addresses[0]` |
+| `UPLINK_ADDR` | кому Poll now | первый `links[]` с блоком `mailer` |
+| `LOG_DIR`     | логи backup/restore | `/srv/log` |
 
-Реальный `fidomon.cfg` узел-специфичен
-и в git не хранится — он входит в `fido-backup`/`fido-restore` (SD-карта,
-переживает перепрошивку eMMC). CLI-флаг `-c <path>` переопределяет путь к
-конфигу, остальные флаги (`-a`, `-f`, `-i`, `-t`) переопределяют отдельные
-значения поверх файла. `-s N` — стартовый экран (0–3), для отладки.
+Из `node.yaml` (как его читает momail; плоский `config.yaml` momail тоже
+понимается): `node.addresses`, `links`, `paths.secure_inbound` (или
+`mailer.secure_inbound`; относительный путь — от каталога файла),
+`mailer.port`, `mailer.api_port`, `mailer.api_token`, `mailer.api_listen`.
+Файл перечитывается при изменении (после Reload cfg, restore, смены токена).
+Без `api_port` API нет: на экране `api --`, действия меню — `no api`.
+
+Реальный `fidomon.cfg` узел-специфичен и в git не хранится — он входит в
+`fido-backup`/`fido-restore` (SD-карта, переживает перепрошивку eMMC).
+
+Флаги: `-c <path>` — другой конфиг (явно указанный обязан читаться),
+`-a <addr>` — адрес узла, `-f <dev>` / `-i <dev>` — framebuffer и джойстик,
+`-s N` — стартовый экран (0–3), `-t` — тестовый режим: кадры в терминал,
+клавиши: стрелки, Enter = Center, `a`, `b`, `q` = выход.
 
 ## Таймауты простоя
 
-- `IDLE_CLOCK_MS` = 60 000 мс (1 мин) — переход на экран-скринсейвер (часы)
-- `IDLE_OFF_MS` = `IDLE_CLOCK_MS` + 600 000 мс (ещё 10 мин) — гасим панель
-  (сон); первое нажатие после сна только будит экран, не выполняет действие
+- `idleClock` = 1 мин — переход на экран-скринсейвер (часы плавают по экрану)
+- `idleOff` = `idleClock` + 10 мин — гасим панель (сон); фоновые опросы
+  стоят; первое нажатие после сна только будит экран, не выполняет действие
 
 ## Сборка
 
+Go ≥ 1.23, без cgo — статический бинарник, на узле ничего ставить не надо:
+
 ```
-gcc -O2 -static -o fidomon fidomon.c
+make            # 64-bit (GOARCH=amd64), бинарник ./fidomon
+make GOARCH=386 # для 32-bit образа Edison (uname -m: i686)
+make test       # тесты на amd64 и 386
 ```
+
+Проверка без железа: `go run . -t -c fidomon.cfg -s 1` (Linux).
 
 Используется в составе Yocto-слоя `meta-fido` (рецепт `fidomon_git.bb`),
 собирается на хосте g4 в контейнере `golded-build`.
@@ -120,7 +122,7 @@ gcc -O2 -static -o fidomon fidomon.c
   Реальные коды кнопок A/B/Center на этой плате — 104/109/288. Совпадение
   было только у Up/Down/Left/Right (103/108/105/106), поэтому навигация по
   статус-экранам работала, а открытие меню по Center — никогда. Исправлено
-  явными числовыми константами `BTN_*`.
+  явными числовыми константами `BTN_*` (в Go — `Btn*` в `input.go`).
 - При переносе проекта на GitHub (декабрь 2026) по ошибке была закоммичена
   устаревшая локальная копия без пунктов Backup/Restore — те уже были
   добавлены ранее тем же днём прямо на сборочном хосте, но не сохранены в
