@@ -76,6 +76,7 @@ static const uint8_t font5x7[96][5] = {
 static uint8_t canvas[H][W];           // 0/1
 static uint16_t *fbmem; static int fbfd = -1; static long fblen;
 static int test_mode = 0;
+static int start_screen = 0;                 // -s N: стартовый экран (для теста)
 static long g_tick = 0;                // секунды с запуска, для часов/скринсейвера
 static long now_ms(void) {
 	struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -171,6 +172,10 @@ static char nodeaddr[32] = "2:5030/165";
 static char uplink_addr[32] = "2:5030/0";
 static char binkd_cfg[128] = "/etc/binkd/binkd.cfg";
 static char log_dir[64] = "/srv/log";
+/* BACKEND=binkd: Mystic + binkd (Edison #1). BACKEND=monode: momail/avocado. */
+static int  monode = 0;
+static char monode_cfg[128] = "/etc/monode/node.yaml";
+static char link_log[128] = "";             // пусто - по умолчанию для бэкенда
 
 static char *trim(char *s) {                 // убрать пробелы/\r по краям (CRLF-конфиги)
 	while (*s == ' ' || *s == '\t') s++;
@@ -197,10 +202,86 @@ static int load_cfg(const char *path) {
 		else if (!strcmp(key, "UPLINK_ADDR")) snprintf(uplink_addr,sizeof uplink_addr,"%s", val);
 		else if (!strcmp(key, "BINKD_CFG"))   snprintf(binkd_cfg,  sizeof binkd_cfg,  "%s", val);
 		else if (!strcmp(key, "LOG_DIR"))     snprintf(log_dir,    sizeof log_dir,    "%s", val);
+		else if (!strcmp(key, "BACKEND"))     monode = !strcmp(val, "monode");
+		else if (!strcmp(key, "MONODE_CFG"))  snprintf(monode_cfg, sizeof monode_cfg, "%s", val);
+		else if (!strcmp(key, "LINK_LOG"))    snprintf(link_log,   sizeof link_log,   "%s", val);
 		else fprintf(stderr, "warn: %s: unknown key %s\n", path, key);
 	}
 	fclose(f);
 	return 0;
+}
+static const char *svc_mailer(void) { return monode ? "momail"  : "binkd";  }
+static const char *svc_bbs(void)    { return monode ? "avocado" : "mystic"; }
+static const char *linklog(void) {
+	if (link_log[0]) return link_log;
+	return monode ? "/etc/monode/data/logs/momail.log" : "/srv/log/binkd.log";
+}
+
+static void toast(const char *msg);
+/* ---------- momail API (только BACKEND=monode) ---------- */
+static char api_token[96] = "";
+static int  api_port = 8080;
+static void load_monode_api(void) {          // api_token/api_port из node.yaml
+	FILE *f = fopen(monode_cfg, "r"); if (!f) return;
+	char buf[256];
+	while (fgets(buf, sizeof buf, f)) {
+		char *l = trim(buf);
+		if (!strncmp(l, "api_token:", 10)) {
+			char *v = trim(l + 10); size_t n = strlen(v);
+			if (n > 1 && (v[0] == '"' || v[0] == '\'') && v[n-1] == v[0]) { v[n-1] = 0; v++; }
+			snprintf(api_token, sizeof api_token, "%s", v);
+		} else if (!strncmp(l, "api_port:", 9)) api_port = atoi(trim(l + 9));
+	}
+	fclose(f);
+	for (char *c = api_token; *c; c++)      // токен идёт в командную строку curl
+		if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.'))
+			{ api_token[0] = 0; break; }
+}
+/* body == NULL - GET, иначе POST JSON. Ответ целиком в out. */
+static int api(const char *path, const char *body, char *out, size_t n) {
+	out[0] = 0;
+	if (!api_token[0]) load_monode_api();
+	if (!api_token[0]) return -1;
+	char cmd[512];
+	if (body) snprintf(cmd, sizeof cmd, "curl -s -m 3 -X POST -H 'Authorization: Bearer %s' "
+		"-H 'Content-Type: application/json' -d '%s' http://127.0.0.1:%d%s 2>/dev/null",
+		api_token, body, api_port, path);
+	else snprintf(cmd, sizeof cmd, "curl -s -m 3 -H 'Authorization: Bearer %s' "
+		"http://127.0.0.1:%d%s 2>/dev/null", api_token, api_port, path);
+	FILE *f = popen(cmd, "r"); if (!f) return -1;
+	size_t r = fread(out, 1, n - 1, f); out[r] = 0;
+	pclose(f);
+	return r ? 0 : -1;
+}
+static int json_str(const char *js, const char *key, char *out, size_t n) {
+	char k[48]; snprintf(k, sizeof k, "\"%s\":\"", key);
+	const char *p = strstr(js, k); if (!p) return -1;
+	p += strlen(k); size_t i = 0;
+	while (*p && *p != '"' && i + 1 < n) out[i++] = *p++;
+	out[i] = 0; return 0;
+}
+static int json_num(const char *js, const char *key, long *v) {
+	char k[48]; snprintf(k, sizeof k, "\"%s\":", key);
+	const char *p = strstr(js, k); if (!p) return -1;
+	*v = strtol(p + strlen(k), NULL, 10); return 0;
+}
+static struct { int ok, muted; long scan_in; char up[24]; long at; } ms = { .at = -100 };
+static void mailer_status(int force) {      // кэш на 3 с: curl на каждый кадр не нужен
+	if (!monode || (!force && g_tick - ms.at < 3)) return;
+	ms.at = g_tick;
+	char buf[8192];
+	ms.ok = api("/api/status", NULL, buf, sizeof buf) == 0 && strstr(buf, "\"address\"");
+	if (!ms.ok) return;
+	ms.muted = strstr(buf, "\"muted\":true") != NULL;
+	if (json_num(buf, "next_scan_in", &ms.scan_in)) ms.scan_in = -1;
+	if (json_str(buf, "uptime", ms.up, sizeof ms.up)) snprintf(ms.up, sizeof ms.up, "?");
+}
+static void mailer_ctl(const char *action, const char *ok_msg) {
+	char body[64], buf[512];
+	snprintf(body, sizeof body, "{\"action\":\"%s\"}", action);
+	int ok = api("/api/control", body, buf, sizeof buf) == 0 && strstr(buf, "\"status\":\"ok\"");
+	toast(ok ? ok_msg : "API error");
+	mailer_status(1);
 }
 
 static int run(const char *cmd, char *out, size_t n) {
@@ -241,7 +322,12 @@ static void wlan_ip(char *b, size_t n) {
 	if (!b[0]) snprintf(b, n, "no ip");
 }
 static void wlan_ssid(char *b, size_t n) {
-	run("connmanctl services 2>/dev/null | awk '/^\\*A/{print $2;exit}'", b, n);
+	// ZT-интерфейс connman тоже считает "Wired" - берём только wifi-сервис
+	run("connmanctl services 2>/dev/null | awk '/^\\*A/ && /wifi_/{print $2;exit}'", b, n);
+	if (!b[0]) snprintf(b, n, "-");
+}
+static void zt_ip(char *b, size_t n) {         // адрес на zt*, без link-local 169.254
+	run("ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^zt/ && $4 !~ /^169\\.254/{split($4,a,\"/\");print a[1];exit}'", b, n);
 	if (!b[0]) snprintf(b, n, "-");
 }
 static int wlan_signal(void) {
@@ -253,8 +339,19 @@ static int count_files(const char *dir) {
 	while ((e = readdir(d))) if (e->d_name[0] != '.') n++;
 	closedir(d); return n;
 }
-static void binkd_last(char *b, size_t n) {
-	run("awk '/done/{t=$2} END{print t}' /var/log/binkd.log 2>/dev/null", b, n);
+static int count_regular(const char *dir) {   // только файлы, без подкаталогов
+	DIR *d = opendir(dir); if (!d) return -1; int n = 0; struct dirent *e;
+	while ((e = readdir(d))) if (e->d_name[0] != '.' && e->d_type == DT_REG) n++;
+	closedir(d); return n;
+}
+/* время последней успешной сессии, HH:MM */
+static void link_last(char *b, size_t n) {
+	char cmd[256];
+	if (monode)   // 2026/12/09 17:06:03 SESSION OUT 2:5030/731 OK ...
+		snprintf(cmd, sizeof cmd, "awk '/ SESSION .* OK /{t=$2} END{print substr(t,1,5)}' '%s' 2>/dev/null", linklog());
+	else          // + 09 Dec 16:46:23 [3938] done (to 2:5030/731@fidonet, OK, ...
+		snprintf(cmd, sizeof cmd, "awk '/ done /{t=$4} END{print substr(t,1,5)}' '%s' 2>/dev/null", linklog());
+	run(cmd, b, n);
 	if (!b[0]) snprintf(b, n, "--:--");
 }
 
@@ -269,23 +366,41 @@ static void human_uptime(char *b, size_t n) {
 static void screen_node(void) {
 	char b[32]; cls();
 	text(0, 0, nodeaddr, 0);
-	snprintf(b, sizeof b, "BBS %s", svc_active("mystic") ? "up" : "DOWN");
+	snprintf(b, sizeof b, "BBS %s", svc_active(svc_bbs()) ? "up" : "DOWN");
 	text(0, 2, b, 0);
-	int m = count_files("/opt/mystic/echomail/in");
-	if (m < 0) m = count_files("/opt/mystic/netmail");
-	snprintf(b, sizeof b, "MAIL %s", m < 0 ? "n/a" : ({ static char t[8]; snprintf(t,8,"%d",m); t; }));
+	if (monode) {                               // как на дашборде momail
+		mailer_status(0);
+		if (!ms.ok) text(0, 5, "api --", 0);
+		else {
+			char u[24]; snprintf(u, sizeof u, "%s", ms.up);
+			size_t l = strlen(u);                   // HH:MM:SS -> HH:MM
+			if (l >= 8 && u[l-3] == ':') u[l-3] = 0;
+			snprintf(b, sizeof b, strlen(u) <= 7 ? "up %s" : "%s", u);
+			text(0, 1, b, 0);
+			if (ms.muted) text(0, 5, "MUTED", 1);
+			else { snprintf(b, sizeof b, "scan %lds", ms.scan_in); text(0, 5, b, 0); }
+		}
+	}
+	int m = monode ? count_regular("/etc/monode/data/inbound")
+	               : count_files("/opt/mystic/echomail/in");
+	if (m < 0 && !monode) m = count_files("/opt/mystic/netmail");
+	if (m < 0) snprintf(b, sizeof b, "IN n/a"); else snprintf(b, sizeof b, "IN %d", m);
 	text(0, 3, b, 0);
-	snprintf(b, sizeof b, "BINK %s", svc_active("binkd") ? "up" : "off");
+	snprintf(b, sizeof b, "%s %s", monode ? "MAIL" : "BINK", svc_active(svc_mailer()) ? "up" : "off");
 	text(0, 4, b, 0);
 }
 static void screen_link(void) {
-	char b[32], t[16]; cls();
+	static char st[16], last[16]; static long fetched = -1;
+	char b[48]; cls();
+	if (g_tick != fetched) {                   // экран быстрый (бегущая строка),
+		fetched = g_tick;                       // данные - раз в секунду
+		snprintf(st, sizeof st, "%s %s", monode ? "mom" : "bnk", svc_active(svc_mailer()) ? "idle" : "off");
+		link_last(last, sizeof last);
+	}
 	text(0, 0, "-- LINK --", 0);
-	snprintf(b, sizeof b, "bnk %s", svc_active("binkd") ? "idle" : "off");
-	text(0, 1, b, 0);
-	binkd_last(t, sizeof t);
-	snprintf(b, sizeof b, "last %s", t); text(0, 2, b, 0);
-	text(0, 3, "up 5030/1", 0);
+	text(0, 1, st, 0);
+	snprintf(b, sizeof b, "last %s", last); text(0, 2, b, 0);
+	snprintf(b, sizeof b, "up %s", uplink_addr); text_marquee(0, 3, COLS, b, 0);
 	text(0, 4, "port 24554", 0);
 }
 static void screen_sys(void) {
@@ -300,7 +415,7 @@ static void screen_sys(void) {
 	text(0, 4, b, 0);
 }
 static void screen_net(void) {
-	static char ip[32] = "", ssid[32] = "";
+	static char ip[32] = "", ssid[32] = "", zt[32] = "";
 	static int sig = 0;
 	static long last_fetch_s = -1;
 	char b[32]; cls();
@@ -309,12 +424,14 @@ static void screen_net(void) {
 		last_fetch_s = g_tick;              // не на каждый кадр анимации
 		wlan_ip(ip, sizeof ip);
 		wlan_ssid(ssid, sizeof ssid);
+		zt_ip(zt, sizeof zt);
 		sig = wlan_signal();
 	}
 	text_marquee(0, 1, COLS, ip, 0);
 	text_marquee(0, 2, COLS, ssid, 0);
-	snprintf(b, sizeof b, "sig %ddBm", sig); text(0, 3, b, 0);
-	if (sig) bar(4, sig > -50 ? 100 : sig < -90 ? 5 : (sig + 95) * 2);
+	snprintf(b, sizeof b, "zt %s", zt); text_marquee(0, 3, COLS, b, 0);
+	snprintf(b, sizeof b, "sig %ddBm", sig); text(0, 4, b, 0);
+	if (sig) bar(5, sig > -50 ? 100 : sig < -90 ? 5 : (sig + 95) * 2);
 }
 static void screen_clock(void) {
 	char b[16]; time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
@@ -339,16 +456,37 @@ static void screen_clock(void) {
 
 /* ---------- меню ---------- */
 
-static const char *menu_items[] = {
-	"Poll now", "Backup", "Restore", "Services", "Network", "Info",
-	"Reboot", "Power off", "Exit"
-};
-#define MENU_N ((int)(sizeof menu_items / sizeof menu_items[0]))
+enum { M_POLL, M_MUTE, M_SCAN, M_RELOAD, M_BACKUP, M_RESTORE, M_SVC, M_NET,
+       M_INFO, M_REBOOT, M_OFF, M_EXIT };
+static int menu_ids[16], menu_n = 0;
+static void build_menu(void) {               // пункты momail - только для monode
+	menu_n = 0;
+	menu_ids[menu_n++] = M_POLL;
+	if (monode) { menu_ids[menu_n++] = M_MUTE; menu_ids[menu_n++] = M_SCAN; menu_ids[menu_n++] = M_RELOAD; }
+	int rest[] = { M_BACKUP, M_RESTORE, M_SVC, M_NET, M_INFO, M_REBOOT, M_OFF, M_EXIT };
+	for (unsigned i = 0; i < sizeof rest / sizeof rest[0]; i++) menu_ids[menu_n++] = rest[i];
+}
+static const char *menu_label(int id) {
+	switch (id) {
+	case M_POLL:    return "Poll now";
+	case M_MUTE:    return ms.muted ? "Unmute" : "Mute";
+	case M_SCAN:    return "Rescan";
+	case M_RELOAD:  return "Reload cfg";
+	case M_BACKUP:  return "Backup";
+	case M_RESTORE: return "Restore";
+	case M_SVC:     return "Services";
+	case M_NET:     return "Network";
+	case M_INFO:    return "Info";
+	case M_REBOOT:  return "Reboot";
+	case M_OFF:     return "Power off";
+	default:        return "Exit";
+	}
+}
 
 static void draw_menu(int sel, int top) {
 	cls(); text(0, 0, "== MENU ==", 0);
-	for (int i = 0; i < 5 && top + i < MENU_N; i++) {
-		char b[16]; snprintf(b, sizeof b, "%-10s", menu_items[top + i]);
+	for (int i = 0; i < 5 && top + i < menu_n; i++) {
+		char b[16]; snprintf(b, sizeof b, "%-10s", menu_label(menu_ids[top + i]));
 		text(0, 1 + i, b, top + i == sel);
 	}
 }
@@ -363,10 +501,23 @@ static void toast(const char *msg) {
  * видно предупреждение - раньше sh молча не запускал команду вовсе. */
 static pid_t job_pid = 0;
 
+/* uid/gid из /etc/passwd без NSS (статическая сборка, BusyBox-система) */
+static int lookup_user(const char *name, uid_t *uid, gid_t *gid) {
+	FILE *f = fopen("/etc/passwd", "r"); if (!f) return -1;
+	char line[256]; size_t nl = strlen(name); int rc = -1;
+	while (fgets(line, sizeof line, f)) {
+		if (strncmp(line, name, nl) || line[nl] != ':') continue;
+		unsigned long u, g;
+		if (sscanf(line + nl, ":%*[^:]:%lu:%lu:", &u, &g) == 2) { *uid = u; *gid = g; rc = 0; }
+		break;
+	}
+	fclose(f); return rc;
+}
+
 static void reap_job(void) {                 // зовётся из главного цикла: без зомби
 	if (job_pid > 0 && waitpid(job_pid, NULL, WNOHANG) == job_pid) job_pid = 0;
 }
-static void spawn_job(const char *what, const char *logname, char *const argv[]) {
+static void spawn_job_as(const char *what, const char *logname, char *const argv[], const char *user) {
 	reap_job();
 	if (job_pid > 0) { toast("busy"); return; }
 	char logpath[128];
@@ -380,12 +531,19 @@ static void spawn_job(const char *what, const char *logname, char *const argv[])
 	if (pid == 0) {
 		setsid();
 		if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+		if (user) {                          // poll-файлы должны принадлежать владельцу outbound
+			uid_t u; gid_t g;
+			if (lookup_user(user, &u, &g) || setgid(g) || setuid(u)) _exit(126);
+		}
 		execvp(argv[0], argv);
 		_exit(127);
 	}
 	job_pid = pid;
 	if (fd >= 0) close(fd);
 	toast(logged ? what : "no log dir!");
+}
+static void spawn_job(const char *what, const char *logname, char *const argv[]) {
+	spawn_job_as(what, logname, argv, NULL);
 }
 static void do_backup(void) {
 	char *argv[] = { "fido-backup", NULL };
@@ -396,6 +554,11 @@ static void do_restore(void) {
 	spawn_job("restoring", "restore.log", argv);
 }
 static void do_poll(void) {
+	if (monode) {   // poll-файл в outbound; звонит сам демон momail
+		char *argv[] = { "momail", "-c", monode_cfg, "-q", uplink_addr, NULL };
+		spawn_job_as("polling...", "poll.log", argv, "monode");
+		return;
+	}
 	char target[48];
 	snprintf(target, sizeof target, "%s@fidonet", uplink_addr);
 	char *argv[] = { "binkd", "-c", "-p", "-P", target, binkd_cfg, NULL };
@@ -419,11 +582,12 @@ int main(int argc, char **argv) {
 	if (load_cfg(cfgpath) < 0 && cfg_explicit) return 1;   // явно указанный -c обязан читаться
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-t")) test_mode = 1;
+		else if (!strcmp(argv[i], "-s") && i+1 < argc) start_screen = atoi(argv[++i]) % 4;
 		else if (!strcmp(argv[i], "-c") && i+1 < argc) i++;    // уже обработано выше
 		else if (!strcmp(argv[i], "-f") && i+1 < argc) fbdev = argv[++i];
 		else if (!strcmp(argv[i], "-i") && i+1 < argc) indev = argv[++i];
 		else if (!strcmp(argv[i], "-a") && i+1 < argc) snprintf(nodeaddr, sizeof nodeaddr, "%s", argv[++i]);
-		else { fprintf(stderr, "usage: %s [-t] [-f fb] [-i input] [-a addr] [-c cfg]\n", argv[0]); return 1; }
+		else { fprintf(stderr, "usage: %s [-t] [-s screen] [-f fb] [-i input] [-a addr] [-c cfg]\n", argv[0]); return 1; }
 	}
 	signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
 
@@ -439,7 +603,8 @@ int main(int argc, char **argv) {
 	int in = open(indev, O_RDONLY | O_NONBLOCK);
 	if (in < 0 && !test_mode) fprintf(stderr, "warn: %s: %s\n", indev, strerror(errno));
 
-	int screen = 0, nscreens = 4, menu = 0, sel = 0, top = 0;
+	int screen = start_screen, nscreens = 4, menu = 0, sel = 0, top = 0;
+	build_menu();
 	long idle_ms = 0, pending = 0; int sleeping = 0;
 	const long IDLE_CLOCK_MS = 60L * 1000;              // минута простоя - часы-скринсейвер
 	const long IDLE_OFF_MS   = IDLE_CLOCK_MS + 600L * 1000;  // ещё 10 минут - гасим панель
@@ -448,7 +613,7 @@ int main(int argc, char **argv) {
 	while (!stop) {
 		// на экране сети строка может бежать - опрашиваем чаще для плавности,
 		// на остальных экранах redraw раз в секунду вполне достаточно
-		int poll_ms = (!menu && !pending && screen == 3 && idle_ms <= IDLE_CLOCK_MS) ? 80 : 1000;
+		int poll_ms = (!menu && !pending && (screen == 1 || screen == 3) && idle_ms <= IDLE_CLOCK_MS) ? 80 : 1000;
 		struct pollfd p = { .fd = in, .events = POLLIN };
 		int ready = in >= 0 ? poll(&p, 1, poll_ms) : (usleep(poll_ms * 1000), 0);
 		int pressed = 0, code = 0;
@@ -478,19 +643,28 @@ int main(int argc, char **argv) {
 			} else if (menu) {
 				switch (code) {
 				case BTN_UP:    if (sel > 0) sel--; if (sel < top) top = sel; break;
-				case BTN_DOWN:  if (sel < MENU_N-1) sel++; if (sel > top+4) top = sel-4; break;
+				case BTN_DOWN:  if (sel < menu_n-1) sel++; if (sel > top+4) top = sel-4; break;
 				case BTN_CENTER: case BTN_B:
 					if (code == BTN_B) { menu = 0; break; }
-					switch (sel) {
-					case 0: do_poll(); break;
-					case 1: do_backup(); break;
-					case 2: pending = 3; confirm("Restore?"); break;
-					case 3: toast(svc_active("mystic")?"mystic up":"mystic DOWN"); break;
-					case 4: { char ip[32]; wlan_ip(ip, sizeof ip); toast(ip); } break;
-					case 5: toast(nodeaddr); break;
-					case 6: pending = 1; confirm("Reboot?"); break;
-					case 7: pending = 2; confirm("Power off?"); break;
-					case 8: menu = 0; break;
+					switch (menu_ids[sel]) {
+					case M_POLL:   do_poll(); break;
+					case M_MUTE:   if (ms.muted) mailer_ctl("unmute", "unmuted");
+					               else          mailer_ctl("mute",   "muted");
+					               break;
+					case M_SCAN:   mailer_ctl("scan", "rescan"); break;
+					case M_RELOAD: mailer_ctl("reload_config", "reloaded"); break;
+					case M_BACKUP: do_backup(); break;
+					case M_RESTORE: pending = 3; confirm("Restore?"); break;
+					case M_SVC: { char b[16];
+						snprintf(b, sizeof b, "%s %s", svc_bbs(), svc_active(svc_bbs()) ? "up" : "DN");
+						toast(b);
+						snprintf(b, sizeof b, "%s %s", svc_mailer(), svc_active(svc_mailer()) ? "up" : "DN");
+						toast(b); } break;
+					case M_NET:    { char ip[32]; wlan_ip(ip, sizeof ip); toast(ip); } break;
+					case M_INFO:   toast(nodeaddr); break;
+					case M_REBOOT: pending = 1; confirm("Reboot?"); break;
+					case M_OFF:    pending = 2; confirm("Power off?"); break;
+					case M_EXIT:   menu = 0; break;
 					} break;
 				default: break;
 				}
@@ -498,7 +672,7 @@ int main(int argc, char **argv) {
 				switch (code) {
 				case BTN_RIGHT: screen = (screen + 1) % nscreens; break;
 				case BTN_LEFT:  screen = (screen + nscreens - 1) % nscreens; break;
-				case BTN_CENTER: menu = 1; sel = top = 0; break;
+				case BTN_CENTER: mailer_status(1); build_menu(); menu = 1; sel = top = 0; break;
 				default: break;
 				}
 			}
