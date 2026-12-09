@@ -47,7 +47,8 @@
   poll-файл создаёт сам momail, со своим владельцем outbound
 - Mute / Unmute, Rescan (`force_scan`), Reload cfg (`reload_config`)
 - Backup — `fido-backup` в фоне (без подтверждения)
-- Restore — подтверждение (A = да), `fido-restore` в фоне
+- Restore — подтверждение (A = да), `fido-restore -R` в фоне: восстановление
+  и перезагрузка (Wi-Fi, fstab и ZT identity подхватываются только после неё)
 - Services — статус avocado и momail: up/DN
 - Network — IP wlan0
 - Info — адрес узла

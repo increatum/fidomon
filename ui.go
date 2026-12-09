@@ -276,7 +276,9 @@ func (u *UI) activate(it menuItem) {
 func (u *UI) doConfirmed(k confirmKind) {
 	switch k {
 	case confirmRestore:
-		u.Toast(u.env.StartJob("restoring", "restore.log", "fido-restore"))
+		// -R: после restore перезагрузка - Wi-Fi/connman, fstab и ZT identity
+		// подхватываются только так, а с джойстика (без сети) иначе не перезагрузить
+		u.Toast(u.env.StartJob("restoring", "restore.log", "fido-restore", "-R"))
 	case confirmReboot:
 		u.Toast("rebooting")
 		u.env.Power("reboot")

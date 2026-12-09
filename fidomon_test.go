@@ -408,7 +408,7 @@ func (e *fakeEnv) Control(_ context.Context, req map[string]any) (string, error)
 	return "ok", e.ctlErr
 }
 func (e *fakeEnv) StartJob(started, _ string, argv ...string) string {
-	e.jobs = append(e.jobs, argv[0])
+	e.jobs = append(e.jobs, strings.Join(argv, " "))
 	return started
 }
 func (e *fakeEnv) Power(a string) { e.power = append(e.power, a) }
@@ -550,7 +550,7 @@ func TestUIMenuActions(t *testing.T) {
 	}
 	u.HandleKey(BtnCenter, now)
 	u.HandleKey(BtnA, now)
-	if len(env.jobs) != 1 || env.jobs[0] != "fido-restore" {
+	if len(env.jobs) != 1 || env.jobs[0] != "fido-restore -R" {
 		t.Fatalf("jobs %v", env.jobs)
 	}
 	u.toasts = nil
