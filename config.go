@@ -68,11 +68,12 @@ func loadConfig(path string, cfg *Config, warn io.Writer) error {
 
 // NodeInfo - то, что fidomon берёт из node.yaml.
 type NodeInfo struct {
-	Address  string // первый адрес узла
-	Uplink   string // первый link, известный мейлеру
-	Inbound  string // secure_inbound (абсолютный путь)
-	Port     int    // BinkP-порт momail
-	APIPort  int    // 0 - API выключен
+	Address  string   // первый адрес узла
+	Uplink   string   // первый link, известный мейлеру
+	Links    []string // все links[].address по порядку (без повторов)
+	Inbound  string   // secure_inbound (абсолютный путь)
+	Port     int      // BinkP-порт momail
+	APIPort  int      // 0 - API выключен
 	APIHost  string
 	APIToken string
 }
@@ -134,6 +135,13 @@ func parseNodeYAML(data []byte, path string) (NodeInfo, error) {
 	if ni.Inbound != "" && !filepath.IsAbs(ni.Inbound) { // относительно файла, как в momail
 		if abs, err := filepath.Abs(path); err == nil {
 			ni.Inbound = filepath.Join(filepath.Dir(abs), ni.Inbound)
+		}
+	}
+	seen := map[string]bool{}
+	for _, l := range nf.Links {
+		if l.Address != "" && !seen[l.Address] {
+			seen[l.Address] = true
+			ni.Links = append(ni.Links, l.Address)
 		}
 	}
 	ni.Port = m.Port

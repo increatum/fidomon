@@ -43,11 +43,14 @@
 
 ### Меню (Center открывает, B закрывает)
 
-- Poll now — `queue_poll` (normal, как `momail -q`) для аплинка через API:
-  poll-файл создаёт сам momail, со своим владельцем outbound
+- Poll now — подменю со всеми `links[]` из node.yaml (и `UPLINK_ADDR`
+  первым, если задан): Center на адресе ставит `queue_poll` (normal, как
+  `momail -q`) через API, poll-файл создаёт сам momail со своим владельцем
+  outbound; подменю остаётся открытым, B или Back — назад в меню
 - Mute / Unmute, Rescan (`force_scan`), Reload cfg (`reload_config`)
 - Backup — `fido-backup` в фоне (без подтверждения)
-- Restore — подтверждение (A = да), `fido-restore` в фоне
+- Restore — подтверждение (A = да), `fido-restore -R` в фоне: восстановление
+  и перезагрузка (Wi-Fi, fstab и ZT identity подхватываются только после неё)
 - Services — статус avocado и momail: up/DN
 - Network — IP wlan0
 - Info — адрес узла
@@ -76,7 +79,7 @@ Backup/Restore пишут вывод в `$LOG_DIR/{backup,restore}.log`. Одн�
 |---|---|---|
 | `MONODE_CFG`  | `node.yaml` узла | `/etc/monode/node.yaml` |
 | `NODE_ADDR`   | адрес на экране | `node.addresses[0]` |
-| `UPLINK_ADDR` | кому Poll now | первый `links[]` с блоком `mailer` |
+| `UPLINK_ADDR` | аплинк на экране LINK и первый в Poll now | первый `links[]` с блоком `mailer` |
 | `LOG_DIR`     | логи backup/restore | `/srv/log` |
 
 Из `node.yaml` (как его читает momail; плоский `config.yaml` momail тоже

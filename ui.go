@@ -79,6 +79,9 @@ type UI struct {
 	screen    int
 	menu      bool
 	sel, top  int
+	poll      []string // открыто подменю Poll now: адреса links, последний - Back
+	psel      int
+	ptop      int
 	confirm   confirmKind
 	waiting   bool // ждём ответа API на действие из меню
 	toasts    []string
@@ -166,6 +169,8 @@ func (u *UI) HandleKey(code uint16, now time.Time) {
 			u.doConfirmed(u.confirm)
 		}
 		u.confirm = confirmNone
+	case u.poll != nil:
+		u.pollKey(code)
 	case u.menu:
 		u.menuKey(code)
 	default:
@@ -181,26 +186,64 @@ func (u *UI) HandleKey(code uint16, now time.Time) {
 	}
 }
 
-func (u *UI) menuKey(code uint16) {
+const listRows = 5 // строк списка под заголовком
+
+// scroll - вверх/вниз по списку из n пунктов, окно в listRows строк.
+func scroll(code uint16, sel, top *int, n int) {
 	switch code {
 	case BtnUp:
-		if u.sel > 0 {
-			u.sel--
-		}
-		if u.sel < u.top {
-			u.top = u.sel
+		if *sel > 0 {
+			*sel--
 		}
 	case BtnDown:
-		if u.sel < len(menuItems)-1 {
-			u.sel++
+		if *sel < n-1 {
+			*sel++
 		}
-		if u.sel > u.top+4 {
-			u.top = u.sel - 4
-		}
+	}
+	*top = min(*top, *sel)
+	*top = max(*top, *sel-(listRows-1))
+}
+
+func (u *UI) menuKey(code uint16) {
+	switch code {
+	case BtnUp, BtnDown:
+		scroll(code, &u.sel, &u.top, len(menuItems))
 	case BtnB:
 		u.menu = false
 	case BtnCenter:
 		u.activate(menuItems[u.sel])
+	}
+}
+
+// pollLinks - адреса для подменю Poll now: UPLINK_ADDR (если задан) и все
+// links из node.yaml.
+func (u *UI) pollLinks() []string {
+	var out []string
+	if u.uplinkAddr != "" {
+		out = append(out, u.uplinkAddr)
+	}
+	for _, a := range u.node().Links {
+		if a != u.uplinkAddr {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (u *UI) pollKey(code uint16) {
+	switch code {
+	case BtnUp, BtnDown:
+		scroll(code, &u.psel, &u.ptop, len(u.poll))
+	case BtnB:
+		u.poll = nil
+	case BtnCenter:
+		if u.psel == len(u.poll)-1 { // Back
+			u.poll = nil
+			return
+		}
+		// poll-файл создаёт сам momail (свой владелец outbound); подменю
+		// остаётся открытым - можно опросить ещё один link
+		u.control("poll queued", map[string]any{"action": "queue_poll", "address": u.poll[u.psel], "flavor": "normal"})
 	}
 }
 
@@ -236,13 +279,13 @@ func shortErr(err error, ok string) string {
 
 func (u *UI) activate(it menuItem) {
 	switch it {
-	case mPoll: // poll-файл создаёт сам momail (свой владелец outbound)
-		up := u.uplink()
-		if up == "" {
-			u.Toast("no uplink")
+	case mPoll:
+		links := u.pollLinks()
+		if len(links) == 0 {
+			u.Toast("no links")
 			return
 		}
-		u.control("poll queued", map[string]any{"action": "queue_poll", "address": up, "flavor": "normal"})
+		u.poll, u.psel, u.ptop = append(links, "Back"), 0, 0
 	case mMute:
 		if st, _ := u.env.Status(); st != nil && st.Muted {
 			u.control("unmuted", map[string]any{"action": "unmute"})
@@ -276,7 +319,9 @@ func (u *UI) activate(it menuItem) {
 func (u *UI) doConfirmed(k confirmKind) {
 	switch k {
 	case confirmRestore:
-		u.Toast(u.env.StartJob("restoring", "restore.log", "fido-restore"))
+		// -R: после restore перезагрузка - Wi-Fi/connman, fstab и ZT identity
+		// подхватываются только так, а с джойстика (без сети) иначе не перезагрузить
+		u.Toast(u.env.StartJob("restoring", "restore.log", "fido-restore", "-R"))
 	case confirmReboot:
 		u.Toast("rebooting")
 		u.env.Power("reboot")
@@ -359,12 +404,29 @@ func (u *UI) Render(c *Canvas, now time.Time) {
 		c.Text(0, 4, "B=no", false)
 		return
 	}
-	if u.menu {
-		c.Text(0, 0, "== MENU ==", false)
-		for i := 0; i < 5 && u.top+i < len(menuItems); i++ {
-			label := u.menuLabel(menuItems[u.top+i])
-			c.Text(0, 1+i, label+strings.Repeat(" ", Cols-len(label)), u.top+i == u.sel)
+	list := func(title string, labels []string, sel, top int) {
+		c.Text(0, 0, title, false)
+		for i := 0; i < listRows && top+i < len(labels); i++ {
+			if top+i == sel { // выбранный пункт инверсный; длинный - бежит
+				if len(labels[sel]) > Cols {
+					u.fast = true
+				}
+				c.Marquee(0, 1+i, Cols, labels[sel], true, ms)
+			} else {
+				c.Text(0, 1+i, labels[top+i], false)
+			}
 		}
+	}
+	if u.poll != nil {
+		list("== POLL ==", u.poll, u.psel, u.ptop)
+		return
+	}
+	if u.menu {
+		labels := make([]string, len(menuItems))
+		for i, it := range menuItems {
+			labels[i] = u.menuLabel(it)
+		}
+		list("== MENU ==", labels, u.sel, u.top)
 		return
 	}
 	if u.Idle(now) {
