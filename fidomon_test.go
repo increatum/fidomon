@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -131,9 +132,9 @@ func TestParseNodeYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := NodeInfo{Address: "2:5030/165", Uplink: "2:5030/731", Inbound: "/etc/monode/data/inbound",
-		Port: 24555, APIPort: 8080, APIHost: "10.0.0.5", APIToken: "tok"}
-	if ni != want {
+	want := NodeInfo{Address: "2:5030/165", Uplink: "2:5030/731", Links: []string{"2:5030/1", "2:5030/731"},
+		Inbound: "/etc/monode/data/inbound", Port: 24555, APIPort: 8080, APIHost: "10.0.0.5", APIToken: "tok"}
+	if !reflect.DeepEqual(ni, want) {
 		t.Fatalf("got  %+v\nwant %+v", ni, want)
 	}
 	// mailer перекрывает paths, api_listen 0.0.0.0 -> localhost, порт по умолчанию
@@ -433,8 +434,9 @@ func newTestUI() (*UI, *fakeEnv, time.Time) {
 	env := &fakeEnv{
 		status: &MailerStatus{StartedAt: time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC), NextScanIn: 42,
 			RecentSessions: []Session{{State: "Finished", EndTime: time.Date(2026, 12, 9, 17, 6, 0, 0, time.UTC)}}},
-		node: NodeInfo{Address: "2:5030/165", Uplink: "2:5030/731", Port: 24554},
-		sys:  SysSnapshot{Mailer: true, BBS: true, WlanIP: "10.0.0.50", SSID: "Home", ZT: "1.2.3.4", Signal: -56, Inbound: 3},
+		node: NodeInfo{Address: "2:5030/165", Uplink: "2:5030/731", Port: 24554,
+			Links: []string{"2:5030/731", "2:5030/1"}},
+		sys: SysSnapshot{Mailer: true, BBS: true, WlanIP: "10.0.0.50", SSID: "Home", ZT: "1.2.3.4", Signal: -56, Inbound: 3},
 	}
 	now := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
 	return NewUI(env, "", "", 0, now), env, now
@@ -508,7 +510,12 @@ func TestUIMenuActions(t *testing.T) {
 	if !row(&c, 0, "== MENU ==", false) || !row(&c, 1, "Poll now  ", true) || !row(&c, 2, "Mute", false) {
 		t.Fatalf("menu\n%s", c.String())
 	}
-	u.HandleKey(BtnCenter, now) // Poll now -> queue_poll через API
+	u.HandleKey(BtnCenter, now) // Poll now -> подменю links
+	u.Render(&c, now)
+	if !row(&c, 0, "== POLL ==", false) || !row(&c, 1, "2:5030/731", true) || !row(&c, 2, "2:5030/1", false) || !row(&c, 3, "Back", false) {
+		t.Fatalf("poll submenu\n%s", c.String())
+	}
+	u.HandleKey(BtnCenter, now) // первый link -> queue_poll через API
 	if !u.waiting {
 		t.Fatal("not waiting for API")
 	}
@@ -520,9 +527,22 @@ func TestUIMenuActions(t *testing.T) {
 		t.Fatalf("toast %q", msg)
 	}
 	u.HandleKey(BtnDown, now) // закрывает тост, не двигает меню
-	if u.sel != 0 {
+	if u.psel != 0 || u.poll == nil {
 		t.Fatal("key during toast moved selection")
 	}
+	u.HandleKey(BtnDown, now) // второй link
+	u.HandleKey(BtnCenter, now)
+	u.Result(<-u.Results())
+	if got := env.control[1]; got["address"] != "2:5030/1" {
+		t.Fatalf("poll 2nd link %v", got)
+	}
+	u.toasts = nil
+	u.HandleKey(BtnDown, now) // Back -> обратно в меню
+	u.HandleKey(BtnCenter, now)
+	if u.poll != nil || !u.menu || u.sel != 0 {
+		t.Fatal("Back must return to menu")
+	}
+	env.control = env.control[:1]
 	env.status.Muted = true
 	u.HandleKey(BtnDown, now)
 	u.Render(&c, now)
@@ -666,5 +686,34 @@ func TestMarquee(t *testing.T) {
 				t.Fatalf("marquee shifted wrong at %d,%d", x, y)
 			}
 		}
+	}
+}
+
+func TestUIPollLinks(t *testing.T) {
+	u, env, now := newTestUI()
+	// UPLINK_ADDR первым, без повторов; B закрывает подменю
+	u.uplinkAddr = "2:5030/1"
+	if got := u.pollLinks(); !reflect.DeepEqual(got, []string{"2:5030/1", "2:5030/731"}) {
+		t.Fatalf("links %v", got)
+	}
+	u.HandleKey(BtnCenter, now)
+	u.HandleKey(BtnCenter, now)
+	u.HandleKey(BtnB, now)
+	if u.poll != nil || !u.menu {
+		t.Fatal("B must close submenu")
+	}
+	// длинный адрес выбранного пункта бежит
+	u.uplinkAddr, env.node.Links = "", []string{"2:5030/731.12345"}
+	u.HandleKey(BtnCenter, now)
+	var c Canvas
+	u.Render(&c, now)
+	if !u.fast {
+		t.Error("long address should scroll")
+	}
+	// нет links
+	u.poll, env.node.Links = nil, nil
+	u.HandleKey(BtnCenter, now)
+	if u.poll != nil || len(u.toasts) != 1 || u.toasts[0] != "no links" {
+		t.Fatalf("no links: %v %v", u.poll, u.toasts)
 	}
 }
